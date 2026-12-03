@@ -140,6 +140,9 @@ geometry_msgs::PoseStamped msg_body_pose;
 shared_ptr<Preprocess> p_pre(new Preprocess());
 shared_ptr<ImuProcess> p_imu(new ImuProcess());
 
+deque<nav_msgs::Odometry::ConstPtr> odom_buffer;
+bool odom_fusion_en = true;
+
 void SigHandle(int sig)
 {
     flg_exit = true;
@@ -361,6 +364,65 @@ void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in)
     imu_buffer.push_back(msg);
     mtx_buffer.unlock();
     sig_buffer.notify_all();
+}
+
+void odom_cbk(const nav_msgs::Odometry::ConstPtr &msg_in)
+{
+    mtx_buffer.lock();
+    odom_buffer.push_back(msg_in);
+    mtx_buffer.unlock();
+}
+
+void update_odom_velocity(double lidar_end_time)
+{
+    if (!odom_fusion_en) return;
+    nav_msgs::Odometry::ConstPtr best_odom = nullptr;
+    double min_dt = 0.1;
+    mtx_buffer.lock();
+    while (odom_buffer.size() > 1 && odom_buffer[1]->header.stamp.toSec() < lidar_end_time - 0.1)
+    {
+        odom_buffer.pop_front();
+    }
+    for (const auto &msg : odom_buffer)
+    {
+        double dt = fabs(msg->header.stamp.toSec() - lidar_end_time);
+        if (dt < min_dt)
+        {
+            min_dt = dt;
+            best_odom = msg;
+        }
+    }
+    mtx_buffer.unlock();
+
+    if (!best_odom) return;
+
+    M3D R_imu_base;
+    R_imu_base << 0.888857509, -0.0169724495, -0.457869267,
+                  0.0193080447, 0.999813494,   0.000421116827,
+                  0.457776724, -0.0092148731,  0.889019436;
+    V3D t_imu_base(0.18465674, -0.00167589, -0.08814141);
+
+    V3D v_base(best_odom->twist.twist.linear.x, best_odom->twist.twist.linear.y, best_odom->twist.twist.linear.z);
+    V3D w_base(best_odom->twist.twist.angular.x, best_odom->twist.twist.angular.y, best_odom->twist.twist.angular.z);
+    V3D p_imu_in_base = -R_imu_base.transpose() * t_imu_base;
+    V3D v_imu_local = R_imu_base * (v_base + w_base.cross(p_imu_in_base));
+
+    state_ikfom x_cur = kf.get_x();
+    V3D v_meas_world = x_cur.rot.toRotationMatrix() * v_imu_local;
+    V3D innov = v_meas_world - V3D(x_cur.vel[0], x_cur.vel[1], x_cur.vel[2]);
+
+    auto P = kf.get_P();
+    Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
+    H.block<3, 3>(0, 12) = Eigen::Matrix3d::Identity();
+    Eigen::Matrix3d R_v = Eigen::Matrix3d::Identity() * 0.01; // sigma_v = 0.1 m/s
+    Eigen::Matrix3d S = H * P * H.transpose() + R_v;
+    Eigen::Matrix<double, 23, 3> K = P * H.transpose() * S.inverse();
+    Eigen::Matrix<double, 23, 1> dx = K * innov;
+
+    x_cur.boxplus(dx);
+    P = (Eigen::Matrix<double, 23, 23>::Identity() - K * H) * P;
+    kf.change_x(x_cur);
+    kf.change_P(P);
 }
 
 double lidar_mean_scantime = 0.0;
@@ -846,6 +908,7 @@ int main(int argc, char** argv)
         nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
     ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
+    ros::Subscriber sub_odom = nh.subscribe("/odom", 200000, odom_cbk);
     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
             ("/cloud_registered", 100000);
     ros::Publisher pubLaserCloudFull_body = nh.advertise<sensor_msgs::PointCloud2>
@@ -958,6 +1021,7 @@ int main(int argc, char** argv)
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
+            update_odom_velocity(Measures.lidar_end_time);
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
