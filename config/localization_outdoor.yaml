@@ -1,0 +1,35 @@
+# 5Hz Global Localization config for large outdoor campuses (Mid-360 + RK3588)
+odom_topic: "/Odometry"
+cloud_topic: "/cloud_registered_body"
+map_frame: "map"
+odom_frame: "camera_init"
+base_frame: "body"
+
+align_rate_hz: 5.0
+window_frames: 3
+reloc_window_frames: 6
+map_voxel_size: 0.35
+scan_voxel_size: 0.45
+min_range: 0.5
+max_align_range: 60.0
+
+vgicp_voxel_resolution: 0.70
+vgicp_max_corr_dist: 1.8
+vgicp_cauchy_scale: 6.0
+vgicp_max_iterations: 8
+num_threads: 3
+estimate_source_cov: true
+min_trans_eig_thresh: 25.0
+max_trans_cond_ratio: 65.0
+
+loc_min_inlier_ratio: 0.52
+loc_max_rmse: 0.35
+max_jump_trans: 1.5
+max_jump_rot_deg: 15.0
+smooth_alpha: 0.40
+
+use_init_pose: false
+auto_relocalize: true
+reloc_fail_count: 15
+reloc_min_inlier_ratio: 0.52
+reloc_max_rmse: 0.40

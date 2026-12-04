@@ -1,0 +1,35 @@
+# 5Hz Global Localization config for indoor corridors & underground garages (Mid-360 + RK3588)
+odom_topic: "/Odometry"
+cloud_topic: "/cloud_registered_body"
+map_frame: "map"
+odom_frame: "camera_init"
+base_frame: "body"
+
+align_rate_hz: 5.0
+window_frames: 2
+reloc_window_frames: 6
+map_voxel_size: 0.20
+scan_voxel_size: 0.30
+min_range: 0.4
+max_align_range: 35.0
+
+vgicp_voxel_resolution: 0.45
+vgicp_max_corr_dist: 1.3
+vgicp_cauchy_scale: 4.5
+vgicp_max_iterations: 8
+num_threads: 3
+estimate_source_cov: true
+min_trans_eig_thresh: 45.0
+max_trans_cond_ratio: 50.0
+
+loc_min_inlier_ratio: 0.58
+loc_max_rmse: 0.25
+max_jump_trans: 1.0
+max_jump_rot_deg: 12.0
+smooth_alpha: 0.35
+
+use_init_pose: false
+auto_relocalize: true
+reloc_fail_count: 15
+reloc_min_inlier_ratio: 0.58
+reloc_max_rmse: 0.30

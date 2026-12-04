@@ -1,0 +1,62 @@
+# Loop closure & pose-graph config for indoor corridors & underground garages (Mid-360 + RK3588)
+odom_topic: "/Odometry"
+cloud_topic: "/cloud_registered_body"
+imu_topic: "/livox/mid360/imu"
+gravity_align_en: true
+map_frame: "map"
+odom_frame: "camera_init"
+base_frame: "body"
+
+keyframe_dist_thresh: 0.6
+keyframe_angle_thresh_deg: 12.0
+keyframe_voxel_size: 0.20
+min_range: 0.4
+max_range: 35.0
+save_raw_scans: true
+save_on_exit: true
+export_voxel_size: 0.10
+
+submap_half_size: 4
+submap_stride: 3
+submap_voxel_size: 0.25
+
+loop_detect_rate_hz: 1.0
+loop_search_radius: 12.0
+loop_min_id_diff: 25
+loop_min_time_diff: 15.0
+loop_cooldown_kfs: 2
+loop_min_inlier_ratio: 0.65
+loop_max_rmse: 0.26
+
+vgicp_voxel_resolution: 0.40
+vgicp_max_corr_dist: 1.2
+vgicp_cauchy_scale: 4.0
+vgicp_max_iterations: 15
+num_threads: 3
+min_trans_eig_thresh: 20000.0
+max_trans_cond_ratio: 18.0
+
+odom_trans_sigma: 0.08
+odom_rot_sigma: 0.03
+loop_trans_sigma: 0.08
+loop_rot_sigma: 0.03
+pgo_cauchy_scale: 2.0
+pgo_max_iterations: 50
+
+std_voxel_res: 0.25
+std_neighbor_radius: 1.0
+std_min_corner_eig: 0.0035
+std_nms_radius: 1.0
+std_max_keypoints: 45
+std_side_resolution: 0.45
+std_min_match_votes: 2
+std_min_geom_inliers: 5
+std_verify_inlier_dist: 0.75
+std_max_drift_ratio: 0.18
+std_min_search_radius: 15.0
+
+map_publish_rate_hz: 0.25
+grid_resolution: 0.08
+grid_z_min: 0.15
+grid_z_max: 1.80
+grid_floor_min: -0.35

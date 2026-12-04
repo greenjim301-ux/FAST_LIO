@@ -1,0 +1,62 @@
+# Loop closure & pose-graph config for large outdoor campuses (Mid-360 + RK3588)
+odom_topic: "/Odometry"
+cloud_topic: "/cloud_registered_body"
+imu_topic: "/livox/mid360/imu"
+gravity_align_en: true
+map_frame: "map"
+odom_frame: "camera_init"
+base_frame: "body"
+
+keyframe_dist_thresh: 1.2
+keyframe_angle_thresh_deg: 15.0
+keyframe_voxel_size: 0.35
+min_range: 0.5
+max_range: 75.0
+save_raw_scans: true
+save_on_exit: true
+export_voxel_size: 0.20
+
+submap_half_size: 4
+submap_stride: 3
+submap_voxel_size: 0.40
+
+loop_detect_rate_hz: 1.0
+loop_search_radius: 20.0
+loop_min_id_diff: 25
+loop_min_time_diff: 20.0
+loop_cooldown_kfs: 4
+loop_min_inlier_ratio: 0.58
+loop_max_rmse: 0.30
+
+vgicp_voxel_resolution: 0.65
+vgicp_max_corr_dist: 1.8
+vgicp_cauchy_scale: 6.0
+vgicp_max_iterations: 15
+num_threads: 3
+min_trans_eig_thresh: 35.0
+max_trans_cond_ratio: 55.0
+
+odom_trans_sigma: 0.06
+odom_rot_sigma: 0.02
+loop_trans_sigma: 0.15
+loop_rot_sigma: 0.05
+pgo_cauchy_scale: 2.0
+pgo_max_iterations: 50
+
+std_voxel_res: 0.45
+std_neighbor_radius: 1.5
+std_min_corner_eig: 0.005
+std_nms_radius: 1.5
+std_max_keypoints: 45
+std_side_resolution: 0.60
+std_min_match_votes: 2
+std_min_geom_inliers: 5
+std_verify_inlier_dist: 1.0
+std_max_drift_ratio: 0.20
+std_min_search_radius: 25.0
+
+map_publish_rate_hz: 0.2
+grid_resolution: 0.15
+grid_z_min: 0.20
+grid_z_max: 2.00
+grid_floor_min: -0.45
