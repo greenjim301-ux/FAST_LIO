@@ -54,6 +54,13 @@ std_min_geom_inliers: 5
 std_verify_inlier_dist: 1.0
 std_max_drift_ratio: 0.20
 std_min_search_radius: 25.0
+loop_min_rot_tol_deg: 20.0
+loop_rot_drift_deg_per_m: 0.25
+loop_max_rot_tol_deg: 60.0
+pcm_enable: true
+pcm_max_kf_gap: 25
+pcm_max_trans_err: 1.5
+pcm_max_rot_err_deg: 8.0
 
 map_publish_rate_hz: 0.2
 grid_resolution: 0.15

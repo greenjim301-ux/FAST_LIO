@@ -175,6 +175,13 @@ class LoopClosureNode {
     pnh_.param<double>("std_verify_inlier_dist", std_params_.verify_inlier_dist, 0.85);
     pnh_.param<double>("std_max_drift_ratio", std_max_drift_ratio_, 0.18);
     pnh_.param<double>("std_min_search_radius", std_min_search_radius_, 15.0);
+    pnh_.param<double>("loop_min_rot_tol_deg", loop_min_rot_tol_deg_, 15.0);
+    pnh_.param<double>("loop_rot_drift_deg_per_m", loop_rot_drift_deg_per_m_, 0.25);
+    pnh_.param<double>("loop_max_rot_tol_deg", loop_max_rot_tol_deg_, 60.0);
+    pnh_.param<bool>("pcm_enable", pcm_enable_, true);
+    pnh_.param<int>("pcm_max_kf_gap", pcm_max_kf_gap_, 25);
+    pnh_.param<double>("pcm_max_trans_err", pcm_max_trans_err_, 1.2);
+    pnh_.param<double>("pcm_max_rot_err_deg", pcm_max_rot_err_deg_, 6.0);
     std_params_.num_threads = std::max(1, gicp_params_.num_threads);
 
     pnh_.param<double>("map_publish_rate_hz", map_publish_rate_hz_, 0.25);
@@ -401,6 +408,8 @@ class LoopClosureNode {
 
   void loopWorker() {
     ros::Rate rate(std::max(0.2, loop_detect_rate_hz_));
+    int last_seen_kf_count = 0;
+    int idle_ticks = 0;
     while (ros::ok() && !stopped_.load() && !g_shutdown_requested.load()) {
       rate.sleep();
       if (stopped_.load() || g_shutdown_requested.load()) break;
@@ -450,7 +459,16 @@ class LoopClosureNode {
       {
         std::lock_guard<std::mutex> lock(graph_mtx_);
         const int n = static_cast<int>(keyframes_.size());
-        const int cand_query = n - 1 - submap_half_size_;
+        if (n != last_seen_kf_count) {
+          last_seen_kf_count = n;
+          idle_ticks = 0;
+        } else if (n > 0) {
+          ++idle_ticks;
+        }
+        int cand_query = n - 1 - submap_half_size_;
+        if (idle_ticks >= 2 && last_query_checked_id_ < n - 1) {
+          cand_query = std::min(n - 1, std::max(cand_query, last_query_checked_id_ + 1));
+        }
         if (cand_query < loop_min_id_diff_ || cand_query <= last_query_checked_id_) {
           continue;
         }
@@ -563,6 +581,84 @@ class LoopClosureNode {
                     res.inlier_ratio, res.rmse, res.min_trans_eig, res.trans_cond_ratio,
                     static_cast<int>(res.is_degenerate));
           continue;
+        }
+
+        // Physical drift-bound check (translation & rotation vs traveled distance)
+        Eigen::Isometry3d T_cand_opt = Eigen::Isometry3d::Identity();
+        Eigen::Isometry3d T_cand_odom = Eigen::Isometry3d::Identity();
+        Eigen::Isometry3d T_query_odom = Eigen::Isometry3d::Identity();
+        double traveled = 0.0;
+        {
+          std::lock_guard<std::mutex> lock(graph_mtx_);
+          T_cand_opt = keyframes_[cand.cand_id].opt_pose;
+          T_cand_odom = keyframes_[cand.cand_id].odom_pose;
+          T_query_odom = keyframes_[query_id].odom_pose;
+          traveled = std::max(0.0, keyframes_[query_id].cum_dist - keyframes_[cand.cand_id].cum_dist);
+        }
+        const Eigen::Isometry3d T_rel_cur = T_cand_opt.inverse() * query_pose;
+        const auto loop_corr = fast_lio_lc::poseDiffNorm(T_rel_cur, res.T_target_source);
+        const double max_allowed_trans =
+            std::max(std_min_search_radius_, std_max_drift_ratio_ * traveled);
+        const double max_allowed_rot = std::min(
+            loop_max_rot_tol_deg_,
+            std::max(loop_min_rot_tol_deg_, loop_rot_drift_deg_per_m_ * traveled));
+
+        if (loop_corr.first > max_allowed_trans || loop_corr.second > max_allowed_rot) {
+          ROS_DEBUG("[LoopReject DriftBound %s] %d<->%d corr=(%.2fm, %.1fdeg) > max=(%.1fm, %.1fdeg) (traveled=%.1fm)",
+                    cand.source.c_str(), cand.cand_id, query_id,
+                    loop_corr.first, loop_corr.second, max_allowed_trans, max_allowed_rot, traveled);
+          continue;
+        }
+
+        // 2-Hit Pairwise Consistency (PCM) for STD loops or large corrections
+        bool pcm_confirmed = true;
+        if (pcm_enable_ &&
+            (cand.source == "STD" || loop_corr.first >= 2.0 || loop_corr.second >= 5.0)) {
+          pcm_confirmed = false;
+          for (const auto& p : pending_loops_) {
+            if (p.query_id == query_id ||
+                std::abs(query_id - p.query_id) > pcm_max_kf_gap_ ||
+                std::abs(cand.cand_id - p.cand_id) > pcm_max_kf_gap_) {
+              continue;
+            }
+            const Eigen::Isometry3d T_odom_c = p.cand_odom.inverse() * T_cand_odom;
+            const Eigen::Isometry3d T_odom_q = p.query_odom.inverse() * T_query_odom;
+            const Eigen::Isometry3d T_cycle =
+                (p.T_cand_query * T_odom_q).inverse() * (T_odom_c * res.T_target_source);
+            const auto cyc_err = fast_lio_lc::poseDiffNorm(T_cycle, Eigen::Isometry3d::Identity());
+            if (cyc_err.first <= pcm_max_trans_err_ && cyc_err.second <= pcm_max_rot_err_deg_) {
+              pcm_confirmed = true;
+              ROS_DEBUG("[LoopPCM Confirmed %s] %d<->%d matched prior %d<->%d (cyc=%.2fm, %.2fdeg)",
+                        cand.source.c_str(), cand.cand_id, query_id,
+                        p.cand_id, p.query_id, cyc_err.first, cyc_err.second);
+              break;
+            }
+          }
+          if (!pcm_confirmed) {
+            PendingLoop pl;
+            pl.cand_id = cand.cand_id;
+            pl.query_id = query_id;
+            pl.T_cand_query = res.T_target_source;
+            pl.cand_odom = T_cand_odom;
+            pl.query_odom = T_query_odom;
+            pending_loops_.push_back(pl);
+            while (pending_loops_.size() > 30) {
+              pending_loops_.pop_front();
+            }
+            ROS_DEBUG("[LoopPending %s] %d<->%d awaiting PCM confirmation (corr=%.2fm, %.1fdeg)",
+                      cand.source.c_str(), cand.cand_id, query_id,
+                      loop_corr.first, loop_corr.second);
+            continue;
+          }
+          // Prune nearby pending loops once confirmed so we don't trigger stale matches
+          for (auto it = pending_loops_.begin(); it != pending_loops_.end();) {
+            if (std::abs(query_id - it->query_id) <= pcm_max_kf_gap_ &&
+                std::abs(cand.cand_id - it->cand_id) <= pcm_max_kf_gap_) {
+              it = pending_loops_.erase(it);
+            } else {
+              ++it;
+            }
+          }
         }
 
         accepted_lc.from_id = cand.cand_id;
@@ -923,6 +1019,22 @@ class LoopClosureNode {
   double loop_max_rmse_ = 0.25;
   double std_max_drift_ratio_ = 0.18;
   double std_min_search_radius_ = 15.0;
+  double loop_min_rot_tol_deg_ = 15.0;
+  double loop_rot_drift_deg_per_m_ = 0.25;
+  double loop_max_rot_tol_deg_ = 60.0;
+  bool pcm_enable_ = true;
+  int pcm_max_kf_gap_ = 25;
+  double pcm_max_trans_err_ = 1.2;
+  double pcm_max_rot_err_deg_ = 6.0;
+
+  struct PendingLoop {
+    int cand_id = -1;
+    int query_id = -1;
+    Eigen::Isometry3d T_cand_query = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d cand_odom = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d query_odom = Eigen::Isometry3d::Identity();
+  };
+  std::deque<PendingLoop> pending_loops_;
 
   double odom_trans_sigma_ = 0.05;
   double odom_rot_sigma_ = 0.02;
