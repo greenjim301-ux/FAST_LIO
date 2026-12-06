@@ -142,6 +142,11 @@ shared_ptr<ImuProcess> p_imu(new ImuProcess());
 
 deque<nav_msgs::Odometry::ConstPtr> odom_buffer;
 bool odom_fusion_en = true;
+string odom_topic = "/odom";
+vector<double> odom_extrinT;
+vector<double> odom_extrinR;
+M3D odom_R_imu_base(Eye3d);
+V3D odom_t_imu_base(Zero3d);
 
 void SigHandle(int sig)
 {
@@ -396,16 +401,10 @@ void update_odom_velocity(double lidar_end_time)
 
     if (!best_odom) return;
 
-    M3D R_imu_base;
-    R_imu_base << 0.888857509, -0.0169724495, -0.457869267,
-                  0.0193080447, 0.999813494,   0.000421116827,
-                  0.457776724, -0.0092148731,  0.889019436;
-    V3D t_imu_base(0.18465674, -0.00167589, -0.08814141);
-
     V3D v_base(best_odom->twist.twist.linear.x, best_odom->twist.twist.linear.y, best_odom->twist.twist.linear.z);
     V3D w_base(best_odom->twist.twist.angular.x, best_odom->twist.twist.angular.y, best_odom->twist.twist.angular.z);
-    V3D p_imu_in_base = -R_imu_base.transpose() * t_imu_base;
-    V3D v_imu_local = R_imu_base * (v_base + w_base.cross(p_imu_in_base));
+    V3D p_imu_in_base = -odom_R_imu_base.transpose() * odom_t_imu_base;
+    V3D v_imu_local = odom_R_imu_base * (v_base + w_base.cross(p_imu_in_base));
 
     state_ikfom x_cur = kf.get_x();
     V3D v_meas_world = x_cur.rot.toRotationMatrix() * v_imu_local;
@@ -849,6 +848,21 @@ int main(int argc, char** argv)
     nh.param<bool>("feature_extract_enable", p_pre->feature_enabled, false);
     nh.param<bool>("runtime_pos_log_enable", runtime_pos_log, 0);
     nh.param<bool>("odom_fusion_en", odom_fusion_en, true);
+    nh.param<string>("odom_fusion/odom_topic", odom_topic, "/odom");
+    nh.param<vector<double>>("odom_fusion/extrinsic_T", odom_extrinT, vector<double>());
+    nh.param<vector<double>>("odom_fusion/extrinsic_R", odom_extrinR, vector<double>());
+    if (odom_extrinT.size() == 3)
+    {
+        odom_t_imu_base << VEC_FROM_ARRAY(odom_extrinT);
+    }
+    if (odom_extrinR.size() == 9)
+    {
+        odom_R_imu_base << MAT_FROM_ARRAY(odom_extrinR);
+    }
+    else if (odom_fusion_en)
+    {
+        ROS_WARN("odom_fusion_en is true, but odom_fusion/extrinsic_R is not set (using Identity).");
+    }
     nh.param<bool>("mapping/extrinsic_est_en", extrinsic_est_en, true);
     nh.param<bool>("pcd_save/pcd_save_en", pcd_save_en, false);
     nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
@@ -909,7 +923,7 @@ int main(int argc, char** argv)
         nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
     ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
-    ros::Subscriber sub_odom = nh.subscribe("/odom", 200000, odom_cbk);
+    ros::Subscriber sub_odom = nh.subscribe(odom_topic, 200000, odom_cbk);
     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
             ("/cloud_registered", 100000);
     ros::Publisher pubLaserCloudFull_body = nh.advertise<sensor_msgs::PointCloud2>

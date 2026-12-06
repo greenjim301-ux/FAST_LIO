@@ -33,3 +33,13 @@ pcd_save:
     pcd_save_en: true
     interval: -1                 # how many LiDAR frames saved in each pcd file; 
                                  # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+
+odom_fusion:
+    odom_topic: "/odom"
+    # Base (wheel odometry) -> Mid-360 IMU extrinsic: p_imu = R * p_base + T
+    # Estimated from M3DGR Corridor02_mid360.bag (pitch -27.91 deg, roll -0.97 deg, yaw +4.20 deg,
+    # lever arm p_imu_in_base = [0.361, 0.137, 0.645] m). Replace with real-vehicle calibration on deployment.
+    extrinsic_T: [ -0.007515, -0.150436, -0.736497 ]
+    extrinsic_R: [  0.881384, -0.064155, -0.468024,
+                    0.064707,  0.997793, -0.014916,
+                    0.467948, -0.017138,  0.883590 ]
