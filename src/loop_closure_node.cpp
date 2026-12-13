@@ -390,8 +390,14 @@ class LoopClosureNode {
     if (center_id < 0 || center_id >= n) {
       return nullptr;
     }
-    const int i0 = std::max(0, center_id - submap_half_size_);
-    const int i1 = std::min(n - 1, center_id + submap_half_size_);
+    int i0 = std::max(0, center_id - submap_half_size_);
+    int i1 = std::min(n - 1, center_id + submap_half_size_);
+    const int full_span = 2 * submap_half_size_;
+    if (i0 == 0) {
+      i1 = std::min(n - 1, full_span);
+    } else if (i1 == n - 1) {
+      i0 = std::max(0, n - 1 - full_span);
+    }
     std::vector<std::pair<Eigen::Isometry3d, small_gicp::PointCloud::Ptr>> frames;
     frames.reserve(static_cast<size_t>(i1 - i0 + 1));
     for (int i = i0; i <= i1; ++i) {
@@ -496,10 +502,14 @@ class LoopClosureNode {
           }
         }
         if (best_radius_id >= 0) {
-          candidates.push_back({
-              best_radius_id,
-              keyframes_[best_radius_id].opt_pose.inverse() * query_pose,
-              "RS"});
+          const Eigen::Isometry3d T_rel =
+              keyframes_[best_radius_id].opt_pose.inverse() * query_pose;
+          candidates.push_back({best_radius_id, T_rel, "RS"});
+          if (best_dist >= 2.0) {
+            Eigen::Isometry3d T_zero_t = Eigen::Isometry3d::Identity();
+            T_zero_t.linear() = T_rel.linear();
+            candidates.push_back({best_radius_id, T_zero_t, "RS0"});
+          }
         }
       }
 
@@ -532,8 +542,12 @@ class LoopClosureNode {
           bool duplicate = false;
           for (const auto& existing : candidates) {
             if (std::abs(existing.cand_id - m.keyframe_id) <= submap_half_size_) {
-              duplicate = true;
-              break;
+              const auto init_diff =
+                  fast_lio_lc::poseDiffNorm(existing.T_cand_query_init, m.T_target_source);
+              if (init_diff.first < 2.0 && init_diff.second < 10.0) {
+                duplicate = true;
+                break;
+              }
             }
           }
           if (!duplicate) {
@@ -545,8 +559,8 @@ class LoopClosureNode {
       if (candidates.empty()) {
         continue;
       }
-      if (candidates.size() > 3) {
-        candidates.resize(3);
+      if (candidates.size() > 5) {
+        candidates.resize(5);
       }
 
       // Prepare query submap with covariances once
@@ -576,9 +590,10 @@ class LoopClosureNode {
             res.inlier_ratio < loop_min_inlier_ratio_ ||
             res.rmse > loop_max_rmse_ ||
             res.is_degenerate) {
-          ROS_DEBUG("[LoopReject %s] %d<->%d inlier=%.2f rmse=%.3f minEig=%.1f cond=%.1f degen=%d",
+          ROS_DEBUG("[LoopReject %s] %d<->%d conv=%d inlier=%.2f rmse=%.3f minEig=%.1f cond=%.1f degen=%d",
                     cand.source.c_str(), cand.cand_id, query_id,
-                    res.inlier_ratio, res.rmse, res.min_trans_eig, res.trans_cond_ratio,
+                    static_cast<int>(res.converged), res.inlier_ratio, res.rmse,
+                    res.min_trans_eig, res.trans_cond_ratio,
                     static_cast<int>(res.is_degenerate));
           continue;
         }
@@ -628,9 +643,9 @@ class LoopClosureNode {
             const auto cyc_err = fast_lio_lc::poseDiffNorm(T_cycle, Eigen::Isometry3d::Identity());
             if (cyc_err.first <= pcm_max_trans_err_ && cyc_err.second <= pcm_max_rot_err_deg_) {
               pcm_confirmed = true;
-              ROS_DEBUG("[LoopPCM Confirmed %s] %d<->%d matched prior %d<->%d (cyc=%.2fm, %.2fdeg)",
-                        cand.source.c_str(), cand.cand_id, query_id,
-                        p.cand_id, p.query_id, cyc_err.first, cyc_err.second);
+              ROS_INFO("[LoopPCM Confirmed %s] %d<->%d matched prior %d<->%d (cyc=%.2fm, %.2fdeg)",
+                       cand.source.c_str(), cand.cand_id, query_id,
+                       p.cand_id, p.query_id, cyc_err.first, cyc_err.second);
               break;
             }
           }
@@ -645,9 +660,9 @@ class LoopClosureNode {
             while (pending_loops_.size() > 30) {
               pending_loops_.pop_front();
             }
-            ROS_DEBUG("[LoopPending %s] %d<->%d awaiting PCM confirmation (corr=%.2fm, %.1fdeg)",
-                      cand.source.c_str(), cand.cand_id, query_id,
-                      loop_corr.first, loop_corr.second);
+            ROS_INFO("[LoopPending %s] %d<->%d awaiting PCM confirmation (corr=%.2fm, %.1fdeg)",
+                     cand.source.c_str(), cand.cand_id, query_id,
+                     loop_corr.first, loop_corr.second);
             continue;
           }
           // Prune nearby pending loops once confirmed so we don't trigger stale matches

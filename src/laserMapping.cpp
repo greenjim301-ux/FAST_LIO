@@ -143,6 +143,11 @@ shared_ptr<ImuProcess> p_imu(new ImuProcess());
 deque<nav_msgs::Odometry::ConstPtr> odom_buffer;
 bool odom_fusion_en = true;
 string odom_topic = "/odom";
+double odom_vel_sigma_xy = 0.05;
+double odom_vel_sigma_z = 0.25;
+double odom_max_ba_norm = 0.15;
+double odom_max_bg_drift = 0.005;
+double odom_gravity_align_alpha = 0.04;
 vector<double> odom_extrinT;
 vector<double> odom_extrinR;
 M3D odom_R_imu_base(Eye3d);
@@ -378,7 +383,112 @@ void odom_cbk(const nav_msgs::Odometry::ConstPtr &msg_in)
     mtx_buffer.unlock();
 }
 
-void update_odom_velocity(double lidar_end_time)
+bool grav_anchored_flag = false;
+S2 init_grav_anchor;
+V3D init_bg_anchor = V3D::Zero();
+double init_acc_norm_anchor = 0.0;
+
+void anchor_gravity_if_needed(const MeasureGroup &meas)
+{
+    if (!odom_fusion_en) return;
+    state_ikfom x_cur = kf.get_x();
+    if (!grav_anchored_flag)
+    {
+        init_grav_anchor = S2(V3D(x_cur.grav[0], x_cur.grav[1], x_cur.grav[2]));
+        init_bg_anchor = V3D(x_cur.bg[0], x_cur.bg[1], x_cur.bg[2]);
+        if (!meas.imu.empty())
+        {
+            double sum_n = 0.0;
+            for (const auto &im : meas.imu)
+            {
+                V3D a(im->linear_acceleration.x, im->linear_acceleration.y, im->linear_acceleration.z);
+                sum_n += a.norm();
+            }
+            init_acc_norm_anchor = sum_n / static_cast<double>(meas.imu.size());
+        }
+        grav_anchored_flag = true;
+    }
+    else
+    {
+        x_cur.grav = init_grav_anchor;
+        auto P = kf.get_P();
+        P.block<2, 23>(21, 0).setZero();
+        P.block<23, 2>(0, 21).setZero();
+        P(21, 21) = 1e-12;
+        P(22, 22) = 1e-12;
+        kf.change_x(x_cur);
+        kf.change_P(P);
+    }
+}
+
+void align_attitude_to_gravity(const MeasureGroup &meas, double alpha)
+{
+    if (!odom_fusion_en || meas.imu.empty() || alpha <= 0.0) return;
+    anchor_gravity_if_needed(meas);
+
+    // Measured gravity-UP unit vector in current IMU body frame
+    V3D z_up_body = V3D::Zero();
+    double eff_alpha = alpha;
+    const auto &imu_last = meas.imu.back();
+    const auto &q = imu_last->orientation;
+    const double q_norm = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+
+    if (q_norm > 0.98 && q_norm < 1.02)
+    {
+        Eigen::Quaterniond q_imu(q.w / q_norm, q.x / q_norm, q.y / q_norm, q.z / q_norm);
+        z_up_body = q_imu.toRotationMatrix().transpose() * V3D(0.0, 0.0, 1.0);
+    }
+    else if (init_acc_norm_anchor > 1e-3)
+    {
+        V3D acc_mean = V3D::Zero();
+        for (const auto &im : meas.imu)
+        {
+            acc_mean += V3D(im->linear_acceleration.x, im->linear_acceleration.y, im->linear_acceleration.z);
+        }
+        acc_mean /= static_cast<double>(meas.imu.size());
+        const double an = acc_mean.norm();
+        if (std::fabs(an - init_acc_norm_anchor) / init_acc_norm_anchor > 0.12) return;
+        z_up_body = acc_mean / an;
+        eff_alpha *= 0.3; // gentler blend when using raw accel
+    }
+    else
+    {
+        return;
+    }
+
+    state_ikfom x_cur = kf.get_x();
+    M3D R_wi = x_cur.rot.toRotationMatrix();
+    V3D g_world_up = -V3D(init_grav_anchor[0], init_grav_anchor[1], init_grav_anchor[2]).normalized();
+    V3D h = R_wi.transpose() * g_world_up;
+
+    // Minimal body-frame roll/pitch rotation dtheta = (alpha * phi) * unit(z x h)
+    // Strictly orthogonal to h (zero yaw perturbation!): Exp(-dtheta) * h -> z_up_body
+    V3D cross_zh = z_up_body.cross(h);
+    const double sin_phi = cross_zh.norm();
+    const double cos_phi = std::max(-1.0, std::min(1.0, z_up_body.dot(h)));
+    const double phi = std::atan2(sin_phi, cos_phi);
+    if (sin_phi < 1e-8 || phi > 0.5) return; // outlier gate (> ~30 deg)
+
+    V3D dtheta = (eff_alpha * phi / sin_phi) * cross_zh;
+    Eigen::Matrix<double, 23, 1> dx = Eigen::Matrix<double, 23, 1>::Zero();
+    dx.segment<3>(3) = dtheta;
+    x_cur.boxplus(dx);
+
+    // Keep gyro bias bounded near initial static calibration in degenerate tunnels
+    if (odom_max_bg_drift > 0.0)
+    {
+        V3D dbg = V3D(x_cur.bg[0], x_cur.bg[1], x_cur.bg[2]) - init_bg_anchor;
+        if (dbg.norm() > odom_max_bg_drift)
+        {
+            V3D bg_clamped = init_bg_anchor + dbg * (odom_max_bg_drift / dbg.norm());
+            x_cur.bg = bg_clamped;
+        }
+    }
+
+    kf.change_x(x_cur);
+}
+
+void update_odom_velocity(double lidar_end_time, bool update_pos)
 {
     if (!odom_fusion_en) return;
     nav_msgs::Odometry::ConstPtr best_odom = nullptr;
@@ -406,20 +516,69 @@ void update_odom_velocity(double lidar_end_time)
     V3D p_imu_in_base = -odom_R_imu_base.transpose() * odom_t_imu_base;
     V3D v_imu_local = odom_R_imu_base * (v_base + w_base.cross(p_imu_in_base));
 
+    // Body-frame velocity observation: z = v_imu_local, h(x) = R^T * v.
+    // Use anisotropic noise in base frame (tight horizontal, looser vertical for slopes/gait)
+    // and restrict Kalman gain strictly to velocity (and optionally position prior before ICP)
+    // so 2D wheel odometry never corrupts attitude (rot), IMU biases (bg/ba), or gravity (grav).
     state_ikfom x_cur = kf.get_x();
-    V3D v_meas_world = x_cur.rot.toRotationMatrix() * v_imu_local;
-    V3D innov = v_meas_world - V3D(x_cur.vel[0], x_cur.vel[1], x_cur.vel[2]);
+    M3D R_wi = x_cur.rot.toRotationMatrix();
+    V3D v_world(x_cur.vel[0], x_cur.vel[1], x_cur.vel[2]);
+    V3D v_pred_body = R_wi.transpose() * v_world;
+    V3D innov = v_imu_local - v_pred_body;
+
+    // Anisotropic measurement covariance in base frame -> IMU body frame
+    M3D R_base_cov = M3D::Zero();
+    R_base_cov(0, 0) = odom_vel_sigma_xy * odom_vel_sigma_xy;
+    R_base_cov(1, 1) = odom_vel_sigma_xy * odom_vel_sigma_xy;
+    R_base_cov(2, 2) = odom_vel_sigma_z * odom_vel_sigma_z;
+    M3D R_v = odom_R_imu_base * R_base_cov * odom_R_imu_base.transpose();
 
     auto P = kf.get_P();
     Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
-    H.block<3, 3>(0, 12) = Eigen::Matrix3d::Identity();
-    Eigen::Matrix3d R_v = Eigen::Matrix3d::Identity() * 0.01; // sigma_v = 0.1 m/s
-    Eigen::Matrix3d S = H * P * H.transpose() + R_v;
-    Eigen::Matrix<double, 23, 3> K = P * H.transpose() * S.inverse();
-    Eigen::Matrix<double, 23, 1> dx = K * innov;
+    H.block<3, 3>(0, 12) = R_wi.transpose();
 
+    M3D S = H * P * H.transpose() + R_v;
+    Eigen::Matrix<double, 23, 3> K = P * H.transpose() * S.inverse();
+
+    // Mask gain rows: never let wheel velocity twist rot(3..5), extrinsics(6..11),
+    // bg(15..17), ba(18..20), or grav(21..22); only update pos(0..2) when requested.
+    if (!update_pos)
+    {
+        K.block<3, 3>(0, 0).setZero();
+    }
+    K.block<9, 3>(3, 0).setZero();   // rot, offset_R_L_I, offset_T_L_I
+    K.block<8, 3>(15, 0).setZero();  // bg, ba, grav
+
+    Eigen::Matrix<double, 23, 1> dx = K * innov;
     x_cur.boxplus(dx);
-    P = (Eigen::Matrix<double, 23, 23>::Identity() - K * H) * P;
+
+    // Prevent accelerometer bias runaway along unobservable degenerate tunnel axes
+    if (odom_max_ba_norm > 0.0)
+    {
+        const double ba_norm = x_cur.ba.norm();
+        if (ba_norm > odom_max_ba_norm)
+        {
+            x_cur.ba *= (odom_max_ba_norm / ba_norm);
+        }
+    }
+
+    if (grav_anchored_flag)
+    {
+        x_cur.grav = init_grav_anchor;
+    }
+
+    // Joseph-form covariance update preserves symmetry and PSD for masked gain K
+    Eigen::Matrix<double, 23, 23> I_KH = Eigen::Matrix<double, 23, 23>::Identity() - K * H;
+    P = I_KH * P * I_KH.transpose() + K * R_v * K.transpose();
+    P = 0.5 * (P + P.transpose());
+    if (grav_anchored_flag)
+    {
+        P.block<2, 23>(21, 0).setZero();
+        P.block<23, 2>(0, 21).setZero();
+        P(21, 21) = 1e-12;
+        P(22, 22) = 1e-12;
+    }
+
     kf.change_x(x_cur);
     kf.change_P(P);
 }
@@ -849,6 +1008,11 @@ int main(int argc, char** argv)
     nh.param<bool>("runtime_pos_log_enable", runtime_pos_log, 0);
     nh.param<bool>("odom_fusion_en", odom_fusion_en, true);
     nh.param<string>("odom_fusion/odom_topic", odom_topic, "/odom");
+    nh.param<double>("odom_fusion/vel_sigma_xy", odom_vel_sigma_xy, 0.05);
+    nh.param<double>("odom_fusion/vel_sigma_z", odom_vel_sigma_z, 0.25);
+    nh.param<double>("odom_fusion/max_ba_norm", odom_max_ba_norm, 0.15);
+    nh.param<double>("odom_fusion/max_bg_drift", odom_max_bg_drift, 0.005);
+    nh.param<double>("odom_fusion/gravity_align_alpha", odom_gravity_align_alpha, 0.04);
     nh.param<vector<double>>("odom_fusion/extrinsic_T", odom_extrinT, vector<double>());
     nh.param<vector<double>>("odom_fusion/extrinsic_R", odom_extrinR, vector<double>());
     if (odom_extrinT.size() == 3)
@@ -1035,8 +1199,11 @@ int main(int argc, char** argv)
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
+            anchor_gravity_if_needed(Measures);
+            update_odom_velocity(Measures.lidar_end_time, true);
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
-            update_odom_velocity(Measures.lidar_end_time);
+            align_attitude_to_gravity(Measures, odom_gravity_align_alpha);
+            update_odom_velocity(Measures.lidar_end_time, false);
             state_point = kf.get_x();
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;

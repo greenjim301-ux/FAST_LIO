@@ -1,0 +1,29 @@
+<launch>
+  <!-- Mapping with Loop Closure & PGO for Deep Robotics M20 Pro (Mid-360 + /dog/imu + /odom) -->
+  <arg name="rviz" default="false" />
+  <arg name="map_save_dir" default="$(find fast_lio)/PCD/map_tunnel" />
+  <arg name="odom_fusion_en" default="true" />
+
+  <rosparam command="load" file="$(find fast_lio)/config/mid360_m20pro_dogimu.yaml" />
+
+  <param name="feature_extract_enable" type="bool" value="0" />
+  <param name="point_filter_num" type="int" value="3" />
+  <param name="max_iteration" type="int" value="3" />
+  <param name="filter_size_surf" type="double" value="0.5" />
+  <param name="filter_size_map" type="double" value="0.5" />
+  <param name="cube_side_length" type="double" value="1000" />
+  <param name="runtime_pos_log_enable" type="bool" value="0" />
+  <param name="odom_fusion_en" type="bool" value="$(arg odom_fusion_en)" />
+  <param name="pcd_save/pcd_save_en" type="bool" value="false" />
+
+  <node pkg="fast_lio" type="fastlio_mapping" name="laserMapping" output="screen" />
+
+  <node pkg="fast_lio" type="fastlio_loop_closure" name="fastlio_loop_closure" output="screen">
+    <rosparam command="load" file="$(find fast_lio)/config/loop_closure_tunnel.yaml" />
+    <param name="map_save_dir" value="$(arg map_save_dir)" />
+  </node>
+
+  <group if="$(arg rviz)">
+    <node launch-prefix="nice" pkg="rviz" type="rviz" name="rviz" args="-d $(find fast_lio)/rviz_cfg/loam_livox.rviz" />
+  </group>
+</launch>

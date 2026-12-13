@@ -1,0 +1,72 @@
+odom_topic: "/Odometry"
+cloud_topic: "/cloud_registered_body"
+imu_topic: "/dog/imu"
+gravity_align_en: true
+map_frame: "map"
+odom_frame: "camera_init"
+base_frame: "body"
+
+keyframe_dist_thresh: 1.0
+keyframe_angle_thresh_deg: 15.0
+keyframe_voxel_size: 0.25
+min_range: 0.5
+max_range: 60.0
+save_raw_scans: false
+save_on_exit: true
+export_voxel_size: 0.15
+
+submap_half_size: 5
+submap_stride: 3
+submap_voxel_size: 0.35
+
+loop_detect_rate_hz: 2.0
+loop_search_radius: 35.0
+loop_min_id_diff: 30
+loop_min_time_diff: 25.0
+loop_cooldown_kfs: 4
+loop_min_inlier_ratio: 0.48
+loop_max_rmse: 0.40
+
+vgicp_voxel_resolution: 0.55
+vgicp_max_corr_dist: 1.5
+vgicp_cauchy_scale: 6.0
+vgicp_max_iterations: 20
+num_threads: 4
+# Strict longitudinal observability (rejects straight tunnel walls) while tolerating
+# high floor/ceiling Z eigenvalues at tunnel portals.
+min_trans_eig_thresh: 150.0
+max_trans_cond_ratio: 150.0
+
+# Tight rotational odometry weight vs translational weight prevents single-portal
+# PGO closures from bowing long corridors into double-walled loops.
+odom_trans_sigma: 0.15
+odom_rot_sigma: 0.001
+loop_trans_sigma: 0.10
+loop_rot_sigma: 0.01
+pgo_cauchy_scale: 2.0
+pgo_max_iterations: 80
+
+std_voxel_res: 0.40
+std_neighbor_radius: 1.5
+std_min_corner_eig: 0.005
+std_nms_radius: 1.5
+std_max_keypoints: 45
+std_side_resolution: 0.55
+std_min_match_votes: 2
+std_min_geom_inliers: 5
+std_verify_inlier_dist: 1.0
+std_max_drift_ratio: 0.20
+std_min_search_radius: 35.0
+loop_min_rot_tol_deg: 20.0
+loop_rot_drift_deg_per_m: 0.25
+loop_max_rot_tol_deg: 60.0
+pcm_enable: true
+pcm_max_kf_gap: 25
+pcm_max_trans_err: 1.5
+pcm_max_rot_err_deg: 8.0
+
+map_publish_rate_hz: 0.2
+grid_resolution: 0.10
+grid_z_min: 0.20
+grid_z_max: 2.00
+grid_floor_min: -0.45

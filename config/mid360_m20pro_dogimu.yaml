@@ -1,0 +1,50 @@
+common:
+    lid_topic:  "/livox/lidar"
+    imu_topic:  "/dog/imu"
+    time_sync_en: false
+    # Calibrated from M20 Pro tunnel bag (/dog/imu lags /livox/imu by ~10 ms)
+    time_offset_lidar_to_imu: 0.010
+
+preprocess:
+    lidar_type: 1                # 1: Livox Mid-360 CustomMsg
+    scan_line: 4
+    blind: 0.5
+
+mapping:
+    acc_cov: 1.0                 # Higher acc_cov avoids gait shocks fighting wheel odom
+    gyr_cov: 0.1
+    b_acc_cov: 0.0000001
+    b_gyr_cov: 0.00000001        # M20 Pro /dog/imu gyro bias drifts < 2e-5 rad/s over 14 min
+    fov_degree:    360
+    det_range:     100.0
+    extrinsic_est_en:  false
+    # T_{I_dog <- L}: calibrated from /dog/imu vs /livox/imu gyro + gravity
+    # RPY = (+0.637 deg, +30.085 deg, -0.318 deg), gravity residual <= 0.085 deg
+    extrinsic_T: [ 0.301, 0.005, 0.201 ]
+    extrinsic_R: [  0.865268,  0.011127,  0.501187,
+                   -0.004803,  0.999892, -0.013907,
+                   -0.501287,  0.009627,  0.865227 ]
+
+publish:
+    path_en:  true
+    scan_publish_en:  true
+    dense_publish_en: true
+    scan_bodyframe_pub_en: true
+
+pcd_save:
+    pcd_save_en: false
+    interval: -1
+
+odom_fusion:
+    odom_topic: "/odom"
+    vel_sigma_xy: 0.05           # m/s horizontal wheel odometry noise
+    vel_sigma_z: 0.25            # m/s vertical noise (allows real slopes & gait)
+    max_ba_norm: 0.15            # m/s^2 accelerometer bias clamp in degenerate tunnels
+    max_bg_drift: 0.005          # rad/s gyro bias drift clamp around static init
+    gravity_align_alpha: 0.04    # post-ICP roll/pitch gravity blend (strictly yaw-free)
+    # T_{I_dog <- Body}: inverse of deep_odom imu_to_body_rpy=[+0.0080, -0.0258, 0.0],
+    # p_I_in_B = [+0.0632, -0.0268, -0.0435] m
+    extrinsic_T: [ -0.062100,  0.026400,  0.045300 ]
+    extrinsic_R: [  0.999667,  0.000000,  0.025797,
+                    0.000206,  0.999968, -0.007997,
+                   -0.025796,  0.008000,  0.999635 ]
