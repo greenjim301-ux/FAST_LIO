@@ -41,6 +41,9 @@ odom_fusion:
     vel_sigma_z: 0.25            # m/s vertical noise (allows real slopes & gait)
     max_ba_norm: 0.15            # m/s^2 accelerometer bias clamp in degenerate tunnels
     max_bg_drift: 0.005          # rad/s gyro bias drift clamp around static init
+    vel_scale_x: 1.0             # extra scale on /odom forward speed; calibrate deep_odom vel_x_scale instead.
+                                 # Use 0.947 only to replay calib_flat_20261212_174552.bag (recorded with vel_x_scale 1.20)
+    degen_eig_ratio: 0.05        # below this, scan matching may not move position along the weakest axis (0 = off)
     gravity_align_alpha: 0.04    # post-ICP roll/pitch gravity blend (strictly yaw-free)
     # T_{I_dog <- Body}: inverse of deep_odom imu_to_body_rpy=[+0.0080, -0.0258, 0.0],
     # p_I_in_B = [+0.0632, -0.0268, -0.0435] m

@@ -148,6 +148,14 @@ double odom_vel_sigma_z = 0.25;
 double odom_max_ba_norm = 0.15;
 double odom_max_bg_drift = 0.005;
 double odom_gravity_align_alpha = 0.04;
+// Degenerate-axis handling: when the weakest translational eigenvalue of the
+// point-to-plane normals (normalised by feature count) is below this threshold,
+// the scan match may not move the position along that axis. <= 0 disables it.
+double odom_degen_eig_ratio = 0.0;
+double odom_vel_scale_x = 1.0; // corrects a systematic forward-speed scale error of the odometry topic
+double degen_eig_last = 1.0;
+V3D degen_axis_last(Zero3d);
+bool degen_active_last = false;
 vector<double> odom_extrinT;
 vector<double> odom_extrinR;
 M3D odom_R_imu_base(Eye3d);
@@ -511,7 +519,7 @@ void update_odom_velocity(double lidar_end_time, bool update_pos)
 
     if (!best_odom) return;
 
-    V3D v_base(best_odom->twist.twist.linear.x, best_odom->twist.twist.linear.y, best_odom->twist.twist.linear.z);
+    V3D v_base(best_odom->twist.twist.linear.x * odom_vel_scale_x, best_odom->twist.twist.linear.y, best_odom->twist.twist.linear.z);
     V3D w_base(best_odom->twist.twist.angular.x, best_odom->twist.twist.angular.y, best_odom->twist.twist.angular.z);
     V3D p_imu_in_base = -odom_R_imu_base.transpose() * odom_t_imu_base;
     V3D v_imu_local = odom_R_imu_base * (v_base + w_base.cross(p_imu_in_base));
@@ -936,6 +944,19 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     match_time  += omp_get_wtime() - match_start;
     double solve_start_  = omp_get_wtime();
     
+    M3D normal_info = M3D::Zero();
+    for (int i = 0; i < effct_feat_num; i++)
+    {
+        const PointType &n_p = corr_normvect->points[i];
+        const V3D n(n_p.x, n_p.y, n_p.z);
+        normal_info += n * n.transpose();
+    }
+    normal_info /= static_cast<double>(effct_feat_num);
+    Eigen::SelfAdjointEigenSolver<M3D> normal_eig(normal_info);
+    degen_eig_last = normal_eig.eigenvalues()(0);
+    degen_axis_last = normal_eig.eigenvectors().col(0);
+    degen_active_last = odom_fusion_en && odom_degen_eig_ratio > 0.0 && degen_eig_last < odom_degen_eig_ratio;
+
     /*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
     ekfom_data.h_x = MatrixXd::Zero(effct_feat_num, 12); //23
     ekfom_data.h.resize(effct_feat_num);
@@ -953,6 +974,8 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         /*** get the normal vector of closest surface/corner ***/
         const PointType &norm_p = corr_normvect->points[i];
         V3D norm_vec(norm_p.x, norm_p.y, norm_p.z);
+        V3D norm_pos = norm_vec;
+        if (degen_active_last) norm_pos -= degen_axis_last * degen_axis_last.dot(norm_vec);
 
         /*** calculate the Measuremnt Jacobian matrix H ***/
         V3D C(s.rot.conjugate() *norm_vec);
@@ -960,11 +983,11 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
         if (extrinsic_est_en)
         {
             V3D B(point_be_crossmat * s.offset_R_L_I.conjugate() * C); //s.rot.conjugate()*norm_vec);
-            ekfom_data.h_x.block<1, 12>(i,0) << norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(A), VEC_FROM_ARRAY(B), VEC_FROM_ARRAY(C);
+            ekfom_data.h_x.block<1, 12>(i,0) << VEC_FROM_ARRAY(norm_pos), VEC_FROM_ARRAY(A), VEC_FROM_ARRAY(B), VEC_FROM_ARRAY(C);
         }
         else
         {
-            ekfom_data.h_x.block<1, 12>(i,0) << norm_p.x, norm_p.y, norm_p.z, VEC_FROM_ARRAY(A), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
+            ekfom_data.h_x.block<1, 12>(i,0) << VEC_FROM_ARRAY(norm_pos), VEC_FROM_ARRAY(A), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
         }
 
         /*** Measuremnt: distance to the closest surface/corner ***/
@@ -1013,6 +1036,8 @@ int main(int argc, char** argv)
     nh.param<double>("odom_fusion/max_ba_norm", odom_max_ba_norm, 0.15);
     nh.param<double>("odom_fusion/max_bg_drift", odom_max_bg_drift, 0.005);
     nh.param<double>("odom_fusion/gravity_align_alpha", odom_gravity_align_alpha, 0.04);
+    nh.param<double>("odom_fusion/degen_eig_ratio", odom_degen_eig_ratio, 0.0);
+    nh.param<double>("odom_fusion/vel_scale_x", odom_vel_scale_x, 1.0);
     nh.param<vector<double>>("odom_fusion/extrinsic_T", odom_extrinT, vector<double>());
     nh.param<vector<double>>("odom_fusion/extrinsic_R", odom_extrinR, vector<double>());
     if (odom_extrinT.size() == 3)
