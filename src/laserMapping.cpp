@@ -56,6 +56,7 @@
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
 #include <geometry_msgs/Vector3.h>
+#include <geometry_msgs/Vector3Stamped.h>
 #include <livox_ros_driver2/CustomMsg.h>
 #include "preprocess.h"
 #include <ikd-Tree/ikd_Tree.h>
@@ -680,6 +681,18 @@ void publish_odometry(const ros::Publisher & pubOdomAftMapped)
     br.sendTransform( tf::StampedTransform( transform, odomAftMapped.header.stamp, "camera_init", "body" ) );
 }
 
+void publish_gravity(const ros::Publisher & pubGravity)
+{
+    // Gravity vector estimated by the ESIKF, expressed in camera_init (m/s^2).
+    geometry_msgs::Vector3Stamped g;
+    g.header.stamp = ros::Time().fromSec(lidar_end_time);
+    g.header.frame_id = "camera_init";
+    g.vector.x = state_point.grav[0];
+    g.vector.y = state_point.grav[1];
+    g.vector.z = state_point.grav[2];
+    pubGravity.publish(g);
+}
+
 void publish_path(const ros::Publisher pubPath)
 {
     set_posestamp(msg_body_pose);
@@ -936,6 +949,8 @@ int main(int argc, char** argv)
             ("/Odometry", 100000);
     ros::Publisher pubPath          = nh.advertise<nav_msgs::Path> 
             ("/path", 100000);
+    ros::Publisher pubGravity       = nh.advertise<geometry_msgs::Vector3Stamped>
+            ("/fast_lio/gravity", 1000);
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
@@ -1049,6 +1064,7 @@ int main(int argc, char** argv)
 
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
+            publish_gravity(pubGravity);
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();

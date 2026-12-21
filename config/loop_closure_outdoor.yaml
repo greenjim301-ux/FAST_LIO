@@ -3,6 +3,10 @@ odom_topic: "/Odometry"
 cloud_topic: "/cloud_registered_body"
 imu_topic: "/livox/mid360/imu"
 gravity_align_en: true
+gravity_source: "fastlio"         # fastlio: ESIKF state.grav (/fast_lio/gravity); imu: raw accel mean (imu_topic)
+gravity_topic: "/fast_lio/gravity"
+gravity_update_thresh_deg: 0.02  # re-level whole graph when ESIKF gravity moves more than this
+gravity_lock_time: 0.0           # s; >0 freezes leveling after this long, 0 = keep following
 map_frame: "map"
 odom_frame: "camera_init"
 base_frame: "body"

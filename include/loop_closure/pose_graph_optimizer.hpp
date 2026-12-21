@@ -86,6 +86,16 @@ class PoseGraphOptimizer {
     poses_[id] = p3;
   }
 
+  // Left-multiply every node by T (global gauge change, e.g. re-leveling).
+  // Relative edges are frame-invariant, so the graph stays consistent.
+  void transformAll(const Eigen::Isometry3d& T) {
+    const Eigen::Quaterniond qT(T.linear());
+    for (auto& kv : poses_) {
+      kv.second.p = T * kv.second.p;
+      kv.second.q = (qT * kv.second.q).normalized();
+    }
+  }
+
   bool hasNode(int id) const { return poses_.find(id) != poses_.end(); }
 
   void addOdomEdge(

@@ -27,6 +27,7 @@
 #include <nav_msgs/Odometry.h>
 #include <nav_msgs/Path.h>
 #include <ros/ros.h>
+#include <geometry_msgs/Vector3Stamped.h>
 #include <sensor_msgs/Imu.h>
 #include <sensor_msgs/PointCloud2.h>
 #include <std_srvs/Trigger.h>
@@ -71,7 +72,11 @@ class LoopClosureNode {
     sub_odom_ = nh_.subscribe(odom_topic_, 200, &LoopClosureNode::odomCallback, this);
     sub_cloud_ = nh_.subscribe(cloud_topic_, 50, &LoopClosureNode::cloudCallback, this);
     if (gravity_align_en_) {
-      sub_imu_ = nh_.subscribe(imu_topic_, 200, &LoopClosureNode::imuCallback, this);
+      if (gravity_source_ == "fastlio") {
+        sub_grav_ = nh_.subscribe(gravity_topic_, 200, &LoopClosureNode::gravityCallback, this);
+      } else {
+        sub_imu_ = nh_.subscribe(imu_topic_, 200, &LoopClosureNode::imuCallback, this);
+      }
     }
 
     pub_corrected_odom_ = nh_.advertise<nav_msgs::Odometry>("/fast_lio/corrected_odom", 50);
@@ -123,6 +128,20 @@ class LoopClosureNode {
     pnh_.param<std::string>("cloud_topic", cloud_topic_, "/cloud_registered_body");
     pnh_.param<std::string>("imu_topic", imu_topic_, "/livox/mid360/imu");
     pnh_.param<bool>("gravity_align_en", gravity_align_en_, true);
+    // "fastlio": use the ESIKF gravity estimate (/fast_lio/gravity); "imu": raw accel mean.
+    pnh_.param<std::string>("gravity_source", gravity_source_, "fastlio");
+    pnh_.param<std::string>("gravity_topic", gravity_topic_, "/fast_lio/gravity");
+    // ESIKF gravity keeps converging while the robot moves (often 1-2 min), so by
+    // default the graph is re-leveled whenever the estimate changes by more than
+    // gravity_update_thresh_deg. gravity_lock_time > 0 freezes it after that many
+    // seconds of gravity messages.
+    pnh_.param<double>("gravity_update_thresh_deg", gravity_update_thresh_deg_, 0.02);
+    pnh_.param<double>("gravity_lock_time", gravity_lock_time_, 0.0);
+    if (gravity_source_ != "fastlio" && gravity_source_ != "imu") {
+      ROS_WARN("[fastlio_loop_closure] Unknown gravity_source '%s', using 'fastlio'.",
+               gravity_source_.c_str());
+      gravity_source_ = "fastlio";
+    }
     pnh_.param<std::string>("map_frame", map_frame_, "map");
     pnh_.param<std::string>("odom_frame", odom_frame_, "camera_init");
     pnh_.param<std::string>("base_frame", base_frame_, "body");
@@ -202,6 +221,121 @@ class LoopClosureNode {
           msg->linear_acceleration.y,
           msg->linear_acceleration.z);
       ++acc_count_;
+    }
+  }
+
+  void gravityCallback(const geometry_msgs::Vector3Stamped::ConstPtr& msg) {
+    if (!gravity_align_en_ || gravity_initialized_.load()) {
+      return;
+    }
+    const Eigen::Vector3d g(msg->vector.x, msg->vector.y, msg->vector.z);
+    if (!g.allFinite() || g.norm() < 1e-3) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(imu_mtx_);
+    const double t = msg->header.stamp.toSec();
+    if (!has_grav_) {
+      first_grav_stamp_ = t;
+      has_grav_ = true;
+    }
+    latest_grav_ = g;
+    latest_grav_stamp_ = t;
+  }
+
+  // Rotate map frame so that 'up' (expressed in odom frame) maps to +Z.
+  // Applies the change as a global gauge rotation of the whole graph.
+  void applyLeveling(const Eigen::Vector3d& up_in_odom, const char* tag, bool log_info = true) {
+    const Eigen::Vector3d u = up_in_odom.normalized();
+    const Eigen::Matrix3d R_new =
+        Eigen::Quaterniond::FromTwoVectors(u, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
+    delta.linear() = R_new * R_level_applied_.transpose();
+    size_t n_kf = 0;
+    {
+      std::lock_guard<std::mutex> lock_g(graph_mtx_);
+      for (auto& kf : keyframes_) {
+        kf.opt_pose = delta * kf.opt_pose;
+      }
+      optimizer_.transformAll(delta);
+      n_kf = keyframes_.size();
+      std::lock_guard<std::mutex> lock_t(tf_mtx_);
+      T_map_odom_ = delta * T_map_odom_;
+    }
+    R_level_applied_ = R_new;
+    const double tilt_deg =
+        std::acos(std::max(-1.0, std::min(1.0, u.dot(Eigen::Vector3d::UnitZ())))) * 180.0 / M_PI;
+    const double corr_deg = Eigen::AngleAxisd(delta.linear()).angle() * 180.0 / M_PI;
+    if (log_info) {
+      ROS_INFO("[fastlio_loop_closure] Gravity leveling (%s): tilt=%.3f deg, correction=%.3f deg, %zu keyframes re-leveled.",
+               tag, tilt_deg, corr_deg, n_kf);
+    } else {
+      ROS_DEBUG("[fastlio_loop_closure] Gravity leveling (%s): tilt=%.3f deg, correction=%.3f deg, %zu keyframes re-leveled.",
+                tag, tilt_deg, corr_deg, n_kf);
+    }
+    if (n_kf > 0) {
+      publishOptimizedPathAndMarkers();
+    }
+  }
+
+  void updateGravityLeveling(int kf_id) {
+    if (!gravity_align_en_ || gravity_initialized_.load()) {
+      return;
+    }
+    if (gravity_source_ == "imu") {
+      if (kf_id != 0) return;
+      Eigen::Vector3d acc_mean = Eigen::Vector3d::UnitZ();
+      int count = 0;
+      {
+        std::lock_guard<std::mutex> lock(imu_mtx_);
+        count = acc_count_;
+        if (count >= 10) {
+          acc_mean = acc_sum_ / static_cast<double>(count);
+        }
+      }
+      if (count >= 10 && acc_mean.norm() > 1e-3) {
+        applyLeveling(acc_mean, "imu mean");
+      }
+      gravity_initialized_.store(true);
+      sub_imu_.shutdown();
+      return;
+    }
+
+    // fastlio source: level at the first estimate, then follow the converging
+    // ESIKF gravity with global graph rotations.
+    Eigen::Vector3d g;
+    double elapsed = 0.0;
+    {
+      std::lock_guard<std::mutex> lock(imu_mtx_);
+      if (!has_grav_) {
+        ROS_WARN_THROTTLE(5.0, "[fastlio_loop_closure] Waiting for gravity on %s ...",
+                          gravity_topic_.c_str());
+        return;
+      }
+      g = latest_grav_;
+      elapsed = latest_grav_stamp_ - first_grav_stamp_;
+    }
+    const Eigen::Vector3d up = (-g).normalized();  // grav points down in camera_init
+    const Eigen::Vector3d up_applied = R_level_applied_.transpose() * Eigen::Vector3d::UnitZ();
+    const double diff_deg =
+        std::acos(std::max(-1.0, std::min(1.0, up.dot(up_applied)))) * 180.0 / M_PI;
+    const bool lock_now = gravity_lock_time_ > 0.0 && elapsed >= gravity_lock_time_;
+
+    if (!gravity_provisional_) {
+      applyLeveling(up, "fastlio initial");
+      gravity_provisional_ = true;
+      gravity_last_report_deg_ = 0.0;
+    } else if (lock_now) {
+      applyLeveling(up, "fastlio locked");
+    } else if (diff_deg >= gravity_update_thresh_deg_) {
+      gravity_accum_corr_deg_ += diff_deg;
+      // Log at INFO every ~0.1 deg of accumulated correction to avoid spam.
+      const bool log_info = gravity_accum_corr_deg_ - gravity_last_report_deg_ >= 0.1;
+      if (log_info) gravity_last_report_deg_ = gravity_accum_corr_deg_;
+      applyLeveling(up, "fastlio update", log_info);
+    }
+    if (lock_now) {
+      gravity_initialized_.store(true);
+      sub_grav_.shutdown();
     }
   }
 
@@ -333,32 +467,7 @@ class LoopClosureNode {
       pcl::io::savePCDFileBinary(kf.raw_pcd_path, *pcl_cloud);
     }
 
-    if (gravity_align_en_ && kf.id == 0 && !gravity_initialized_.load()) {
-      Eigen::Vector3d acc_mean = Eigen::Vector3d::UnitZ();
-      int count = 0;
-      {
-        std::lock_guard<std::mutex> lock(imu_mtx_);
-        count = acc_count_;
-        if (count >= 10) {
-          acc_mean = acc_sum_ / static_cast<double>(count);
-        }
-      }
-      if (count >= 10 && acc_mean.norm() > 1e-3) {
-        const Eigen::Vector3d u_g = acc_mean.normalized();
-        const Eigen::Matrix3d R_level =
-            Eigen::Quaterniond::FromTwoVectors(u_g, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-        {
-          std::lock_guard<std::mutex> lock(tf_mtx_);
-          T_map_odom_.setIdentity();
-          T_map_odom_.linear() = R_level;
-        }
-        const double tilt_deg = std::acos(std::max(-1.0, std::min(1.0, u_g.dot(Eigen::Vector3d::UnitZ())))) * 180.0 / M_PI;
-        ROS_INFO("[fastlio_loop_closure] Gravity leveling applied from %d IMU samples (tilt=%.2f deg).",
-                 count, tilt_deg);
-      }
-      gravity_initialized_.store(true);
-      sub_imu_.shutdown();
-    }
+    updateGravityLeveling(kf.id);
 
     Eigen::Isometry3d T_map_odom_snap;
     {
@@ -692,11 +801,10 @@ class LoopClosureNode {
             new_T_map_odom = latest_kf.opt_pose * latest_kf.odom_pose.inverse();
             loops_.push_back(accepted_lc);
             last_loop_query_id_ = query_id;
+            // Update under graph_mtx_ so a concurrent re-leveling cannot interleave.
+            std::lock_guard<std::mutex> lock_t(tf_mtx_);
+            T_map_odom_ = new_T_map_odom;
           }
-        }
-        {
-          std::lock_guard<std::mutex> lock(tf_mtx_);
-          T_map_odom_ = new_T_map_odom;
         }
         publishOptimizedPathAndMarkers();
       }
@@ -982,6 +1090,7 @@ class LoopClosureNode {
   ros::Subscriber sub_odom_;
   ros::Subscriber sub_cloud_;
   ros::Subscriber sub_imu_;
+  ros::Subscriber sub_grav_;
   ros::Publisher pub_corrected_odom_;
   ros::Publisher pub_optimized_path_;
   ros::Publisher pub_global_map_;
@@ -1066,6 +1175,18 @@ class LoopClosureNode {
   Eigen::Vector3d acc_sum_ = Eigen::Vector3d::Zero();
   int acc_count_ = 0;
   std::atomic<bool> gravity_initialized_{false};
+  std::string gravity_source_ = "fastlio";
+  std::string gravity_topic_ = "/fast_lio/gravity";
+  double gravity_update_thresh_deg_ = 0.02;
+  double gravity_lock_time_ = 0.0;
+  double gravity_accum_corr_deg_ = 0.0;
+  double gravity_last_report_deg_ = 0.0;
+  bool has_grav_ = false;
+  double first_grav_stamp_ = 0.0;
+  double latest_grav_stamp_ = 0.0;
+  Eigen::Vector3d latest_grav_ = Eigen::Vector3d::Zero();
+  bool gravity_provisional_ = false;
+  Eigen::Matrix3d R_level_applied_ = Eigen::Matrix3d::Identity();
 
   // Graph & descriptors
   mutable std::mutex graph_mtx_;
