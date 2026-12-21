@@ -29,6 +29,8 @@ max_jump_rot_deg: 12.0
 smooth_alpha: 0.35
 
 use_init_pose: false
+init_gravity_level: true    # replace roll/pitch of manual initial pose with ESIKF gravity tilt
+gravity_topic: "/fast_lio/gravity"
 auto_relocalize: true
 reloc_fail_count: 15
 reloc_min_inlier_ratio: 0.58

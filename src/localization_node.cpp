@@ -18,6 +18,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 
 #include <geometry_msgs/PoseWithCovarianceStamped.h>
+#include <geometry_msgs/Vector3Stamped.h>
 #include <nav_msgs/Odometry.h>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
@@ -51,6 +52,9 @@ class LocalizationNode {
     sub_odom_ = nh_.subscribe(odom_topic_, 200, &LocalizationNode::odomCallback, this);
     sub_cloud_ = nh_.subscribe(cloud_topic_, 50, &LocalizationNode::cloudCallback, this);
     sub_init_pose_ = nh_.subscribe("/initialpose", 10, &LocalizationNode::initialPoseCallback, this);
+    if (init_gravity_level_) {
+      sub_grav_ = nh_.subscribe(gravity_topic_, 20, &LocalizationNode::gravityCallback, this);
+    }
 
     pub_localized_odom_ = nh_.advertise<nav_msgs::Odometry>("/fast_lio/localized_odom", 50);
     pub_prior_map_ = nh_.advertise<sensor_msgs::PointCloud2>("/fast_lio/prior_map", 1, true);
@@ -126,6 +130,11 @@ class LocalizationNode {
     pnh_.param<double>("smooth_alpha", smooth_alpha_, 0.4);
 
     pnh_.param<bool>("use_init_pose", use_init_pose_, false);
+    // Manual initial poses (/initialpose, init_*) usually carry roll=pitch=0, but the
+    // body (IMU) frame may be mounted tilted. When enabled, roll/pitch are replaced by
+    // the ESIKF gravity estimate; x/y/z and heading are kept from the given pose.
+    pnh_.param<bool>("init_gravity_level", init_gravity_level_, true);
+    pnh_.param<std::string>("gravity_topic", gravity_topic_, "/fast_lio/gravity");
     double init_x = 0.0, init_y = 0.0, init_z = 0.0;
     double init_roll = 0.0, init_pitch = 0.0, init_yaw = 0.0;
     pnh_.param<double>("init_x", init_x, 0.0);
@@ -202,8 +211,8 @@ class LocalizationNode {
       std::lock_guard<std::mutex> lock(state_mtx_);
       latest_odom_ = T_odom_base;
       has_odom_ = true;
-      if (has_pending_init_pose_) {
-        T_map_odom_ = pending_init_pose_ * T_odom_base.inverse();
+      if (has_pending_init_pose_ && (!init_gravity_level_ || has_grav_)) {
+        T_map_odom_ = levelInitPoseLocked(pending_init_pose_, T_odom_base) * T_odom_base.inverse();
         has_pending_init_pose_ = false;
         initialized_.store(true);
         force_accept_once_.store(true);
@@ -259,8 +268,8 @@ class LocalizationNode {
   void initialPoseCallback(const geometry_msgs::PoseWithCovarianceStamped::ConstPtr& msg) {
     const Eigen::Isometry3d T_map_base = fast_lio_lc::poseToIsometry(msg->pose.pose);
     std::lock_guard<std::mutex> lock(state_mtx_);
-    if (has_odom_) {
-      T_map_odom_ = T_map_base * latest_odom_.inverse();
+    if (has_odom_ && (!init_gravity_level_ || has_grav_)) {
+      T_map_odom_ = levelInitPoseLocked(T_map_base, latest_odom_) * latest_odom_.inverse();
       initialized_.store(true);
       needs_relocalize_.store(false);
       force_accept_once_.store(true);
@@ -272,6 +281,48 @@ class LocalizationNode {
     }
     ROS_INFO("[fastlio_localization] Received /initialpose (%.2f, %.2f, %.2f)",
              T_map_base.translation().x(), T_map_base.translation().y(), T_map_base.translation().z());
+  }
+
+  void gravityCallback(const geometry_msgs::Vector3Stamped::ConstPtr& msg) {
+    const Eigen::Vector3d g(msg->vector.x, msg->vector.y, msg->vector.z);
+    if (!g.allFinite() || g.norm() < 1e-3) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    latest_grav_ = g;
+    has_grav_ = true;
+  }
+
+  // Replace roll/pitch of a user-given map->body pose with the gravity-derived tilt
+  // of the current body frame. Keeps translation and heading (yaw of body x-axis).
+  // Requires state_mtx_.
+  Eigen::Isometry3d levelInitPoseLocked(
+      const Eigen::Isometry3d& T_map_base_user,
+      const Eigen::Isometry3d& T_odom_base) const {
+    if (!init_gravity_level_ || !has_grav_) {
+      return T_map_base_user;
+    }
+    // Up direction in body frame (grav points down in camera_init).
+    const Eigen::Vector3d up_b = T_odom_base.linear().transpose() * (-latest_grav_).normalized();
+    // body -> level frame, heading still arbitrary.
+    const Eigen::Matrix3d R_lvl =
+        Eigen::Quaterniond::FromTwoVectors(up_b, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const Eigen::Vector3d x_lvl = R_lvl.col(0);
+    const Eigen::Vector3d x_user = T_map_base_user.linear().col(0);
+    if (std::hypot(x_lvl.x(), x_lvl.y()) < 0.2 || std::hypot(x_user.x(), x_user.y()) < 0.2) {
+      ROS_WARN("[fastlio_localization] Body x-axis near vertical, initial pose not gravity-leveled.");
+      return T_map_base_user;
+    }
+    const double yaw_user = std::atan2(x_user.y(), x_user.x());
+    const double yaw_cur = std::atan2(x_lvl.y(), x_lvl.x());
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.linear() = Eigen::AngleAxisd(yaw_user - yaw_cur, Eigen::Vector3d::UnitZ()).toRotationMatrix() * R_lvl;
+    T.translation() = T_map_base_user.translation();
+    const double tilt_deg =
+        std::acos(std::max(-1.0, std::min(1.0, up_b.dot(Eigen::Vector3d::UnitZ())))) * 180.0 / M_PI;
+    ROS_INFO("[fastlio_localization] Initial pose gravity-leveled: body tilt=%.2f deg, yaw=%.1f deg.",
+             tilt_deg, yaw_user * 180.0 / M_PI);
+    return T;
   }
 
   bool relocalizeService(std_srvs::Trigger::Request& /*req*/, std_srvs::Trigger::Response& res) {
@@ -537,6 +588,7 @@ class LocalizationNode {
   ros::Subscriber sub_odom_;
   ros::Subscriber sub_cloud_;
   ros::Subscriber sub_init_pose_;
+  ros::Subscriber sub_grav_;
   ros::Publisher pub_localized_odom_;
   ros::Publisher pub_prior_map_;
   ros::Publisher pub_aligned_scan_;
@@ -565,6 +617,8 @@ class LocalizationNode {
   double smooth_alpha_ = 0.4;
 
   bool use_init_pose_ = false;
+  bool init_gravity_level_ = true;
+  std::string gravity_topic_ = "/fast_lio/gravity";
   bool auto_relocalize_ = true;
   int reloc_fail_count_ = 15;
   double reloc_min_inlier_ratio_ = 0.55;
@@ -589,6 +643,8 @@ class LocalizationNode {
   Eigen::Isometry3d pending_init_pose_ = Eigen::Isometry3d::Identity();
   bool has_odom_ = false;
   bool has_pending_init_pose_ = false;
+  bool has_grav_ = false;
+  Eigen::Vector3d latest_grav_ = Eigen::Vector3d::Zero();
   ros::Time last_tf_stamp_;
 
   std::atomic<bool> initialized_{false};
