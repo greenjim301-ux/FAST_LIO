@@ -456,6 +456,76 @@ bool update_odom_velocity(double lidar_end_time)
     return true;
 }
 
+// Solve the up direction (in the odom frame) and the accelerometer bias together, then freeze both once the up
+// direction is known to gravity_calib_sigma degrees (0 = off). A bias looks like a tilt until the robot has turned,
+// so standing still does not help. Later data is not used: the attitude slowly bends in long corridors, and that
+// would be taken for a bias.
+double gravity_calib_sigma = 0.0;
+bool gravity_calibrated = false;
+V3D calib_up_world(Zero3d);  // unit vector
+V3D calib_acc_bias(Zero3d);  // in g, IMU frame
+double calib_acc_norm = 1.0; // raw accelerometer units per g
+
+void calibrate_gravity(const MeasureGroup &meas)
+{
+    static Eigen::Matrix<double, 6, 6> info = Eigen::Matrix<double, 6, 6>::Zero();
+    static Eigen::Matrix<double, 6, 1> rhs = Eigen::Matrix<double, 6, 1>::Zero();
+    static double norm_sum = 0.0;
+    static int norm_num = 0;
+    const double bias_sigma = 0.02;               // g, prior of the bias
+    const double acc_sigma = 0.02 * sqrt(10.0);   // g, mean over one 0.1 s scan while walking
+    if (gravity_calib_sigma <= 0.0 || meas.imu.empty()) return;
+    state_ikfom x_cur = kf.get_x();
+    if (!gravity_calibrated)
+    {
+        const M3D rot_end = x_cur.rot.toRotationMatrix();
+        const V3D bg(x_cur.bg);
+        V3D acc_world(Zero3d);
+        M3D rot_mean(Eye3d * 0.0);
+        const double t_end = meas.imu.back()->header.stamp.toSec();
+        for (const auto &imu : meas.imu)
+        {
+            const V3D acc(imu->linear_acceleration.x, imu->linear_acceleration.y, imu->linear_acceleration.z);
+            const V3D gyr(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
+            if (norm_num < 200) { norm_sum += acc.norm(); norm_num++; } // the unit can be g or m/s^2
+            const M3D rot = rot_end * Exp(V3D(bg - gyr), t_end - imu->header.stamp.toSec());
+            acc_world += rot * acc;
+            rot_mean += rot;
+        }
+        const double n = double(meas.imu.size());
+        acc_world /= n * norm_sum / norm_num;
+        Eigen::Matrix<double, 3, 6> J;
+        J << M3D(Eye3d), M3D(rot_mean / n); // acc_world = up + R * bias
+        info += J.transpose() * J / (acc_sigma * acc_sigma);
+        rhs += J.transpose() * acc_world / (acc_sigma * acc_sigma);
+        Eigen::Matrix<double, 6, 6> info_prior = info;
+        info_prior.bottomRightCorner<3, 3>() += M3D(Eye3d) / (bias_sigma * bias_sigma);
+        const Eigen::Matrix<double, 6, 6> cov = info_prior.inverse();
+        const Eigen::Matrix<double, 6, 1> sol = cov * rhs;
+        const V3D up = sol.head<3>().normalized();
+        const M3D tangent = M3D(Eye3d) - up * up.transpose();
+        const M3D cov_tilt = tangent * cov.topLeftCorner<3, 3>() * tangent;
+        const double sigma = sqrt(Eigen::SelfAdjointEigenSolver<M3D>(cov_tilt).eigenvalues()(2)) * 180.0 / M_PI;
+        if (!std::isfinite(sigma) || sigma > gravity_calib_sigma) return;
+        gravity_calibrated = true;
+        calib_up_world = up;
+        calib_acc_bias = sol.tail<3>();
+        calib_acc_norm = norm_sum / norm_num;
+        ROS_INFO("Gravity calibrated %.1f s after the start: accelerometer bias %.1f %.1f %.1f mg, moved %.2f deg from the filter gravity",
+                 t_end - first_lidar_time, calib_acc_bias(0) * 1e3, calib_acc_bias(1) * 1e3, calib_acc_bias(2) * 1e3,
+                 acos(std::min(1.0, std::max(-1.0, up.dot(-V3D(x_cur.grav[0], x_cur.grav[1], x_cur.grav[2]).normalized())))) * 180.0 / M_PI);
+    }
+    // Keep the filter gravity there, otherwise it drifts to explain attitude errors.
+    const double g_norm = V3D(x_cur.grav[0], x_cur.grav[1], x_cur.grav[2]).norm();
+    x_cur.grav = S2(V3D(-calib_up_world * g_norm));
+    auto P = kf.get_P();
+    P.block<2, 23>(21, 0).setZero();
+    P.block<23, 2>(0, 21).setZero();
+    P(21, 21) = P(22, 22) = 1e-8;
+    kf.change_x(x_cur);
+    kf.change_P(P);
+}
+
 // Time constant for pulling roll/pitch towards the averaged accelerometer direction, s (0 = off).
 double gravity_level_tau = 0.0;
 double gravity_level_error = 0.0; // rad, before the correction
@@ -484,7 +554,8 @@ void level_with_gravity(const MeasureGroup &meas)
     for (const auto &imu : meas.imu)
     {
         const double t = imu->header.stamp.toSec();
-        const V3D acc(imu->linear_acceleration.x, imu->linear_acceleration.y, imu->linear_acceleration.z);
+        V3D acc(imu->linear_acceleration.x, imu->linear_acceleration.y, imu->linear_acceleration.z);
+        acc = acc.normalized() - calib_acc_bias; // the bias stays zero until it is calibrated
         const V3D gyr(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
         const double dt = t - last_time;
         if (last_time < 0.0 || dt > 0.5) up_imu = x_cur.rot.conjugate() * up_world;
@@ -787,6 +858,31 @@ void publish_gravity(const ros::Publisher & pubGravity)
     pubGravity.publish(g);
 }
 
+// Mean accelerometer reading of the scan with the calibrated bias removed, in g and in the IMU frame at the end of
+// the scan. Not smoothed over scans: that would need the gyro bias, which the filter gets wrong while scan matching
+// bends the map. The loop closure node averages it between keyframes.
+void publish_measured_up(const ros::Publisher & pubMeasuredUp, const MeasureGroup &meas)
+{
+    if (!gravity_calibrated || meas.imu.empty()) return;
+    const V3D bg(state_point.bg);
+    const double t_end = meas.imu.back()->header.stamp.toSec();
+    V3D sum(Zero3d);
+    for (const auto &imu : meas.imu)
+    {
+        const V3D acc(imu->linear_acceleration.x, imu->linear_acceleration.y, imu->linear_acceleration.z);
+        const V3D gyr(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
+        sum += Exp(V3D(bg - gyr), t_end - imu->header.stamp.toSec()) * V3D(acc / calib_acc_norm - calib_acc_bias);
+    }
+    sum /= double(meas.imu.size());
+    geometry_msgs::Vector3Stamped up;
+    up.header.stamp = ros::Time().fromSec(lidar_end_time);
+    up.header.frame_id = "body";
+    up.vector.x = sum(0);
+    up.vector.y = sum(1);
+    up.vector.z = sum(2);
+    pubMeasuredUp.publish(up);
+}
+
 void publish_path(const ros::Publisher pubPath)
 {
     set_posestamp(msg_body_pose);
@@ -996,6 +1092,7 @@ int main(int argc, char** argv)
         ROS_WARN("odom_fusion_en is true, but odom_fusion/extrinsic_R is not set (using Identity).");
     }
     nh.param<double>("odom_fusion/degen_vel_tau", degen_vel_tau, 0.0);
+    nh.param<double>("mapping/gravity_calib_sigma", gravity_calib_sigma, 0.0);
     nh.param<double>("mapping/gravity_level_tau", gravity_level_tau, 0.0);
     nh.param<bool>("mapping/extrinsic_est_en", extrinsic_est_en, true);
     nh.param<bool>("pcd_save/pcd_save_en", pcd_save_en, false);
@@ -1070,6 +1167,8 @@ int main(int argc, char** argv)
             ("/Odometry", 100000);
     ros::Publisher pubPath          = nh.advertise<nav_msgs::Path> 
             ("/path", 100000);
+    ros::Publisher pubMeasuredUp    = nh.advertise<geometry_msgs::Vector3Stamped>
+            ("/fast_lio/measured_up", 100000);
     ros::Publisher pubGravity       = nh.advertise<geometry_msgs::Vector3Stamped>
             ("/fast_lio/gravity", 1000);
     // [0] lidar_end_time [1] degenerate [2] min_ratio [3-5] weakest direction in IMU frame [6] odom_used
@@ -1187,6 +1286,7 @@ int main(int argc, char** argv)
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
             const state_ikfom x_lidar = kf.get_x();
             if (!odom_before_lidar) odom_used_this_scan = update_odom_velocity(Measures.lidar_end_time);
+            calibrate_gravity(Measures);
             level_with_gravity(Measures);
             state_point = kf.get_x();
             {
@@ -1219,6 +1319,7 @@ int main(int argc, char** argv)
             /******* Publish odometry *******/
             publish_odometry(pubOdomAftMapped);
             publish_gravity(pubGravity);
+            publish_measured_up(pubMeasuredUp, Measures);
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();

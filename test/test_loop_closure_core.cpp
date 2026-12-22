@@ -363,6 +363,34 @@ bool test5_large_drift_corridor_closure() {
   return true;
 }
 
+bool test6_gravity_straightens_bent_chain() {
+  std::cout << "\n[Test 6] Gravity constraints on a slowly bending 400 m chain..." << std::endl;
+  const int N = 400;
+  const double bend = 1.5 * M_PI / 180.0 / N;  // rad per keyframe
+  std::mt19937 rng(7);
+  std::normal_distribution<double> noise(0.0, 1.0 * M_PI / 180.0);
+  fast_lio_lc::PoseGraphOptimizer opt;
+  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+  opt.addNode(0, pose);
+  for (int i = 1; i < N; ++i) {
+    Eigen::Isometry3d rel = Eigen::Isometry3d::Identity();
+    rel.translation().x() = 1.0;
+    rel.linear() = Eigen::AngleAxisd(bend, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    pose = pose * rel;
+    opt.addNode(i, pose);
+    opt.addOdomEdge(i - 1, i, rel, 0.06, 0.02);
+    // The true path is flat; the measured up direction carries 1 deg of noise.
+    opt.setGravityFactor(i, Eigen::Vector3d(noise(rng), noise(rng), 1.0), 20.0 * 0.02);
+  }
+  const double before = opt.getPose(N - 1).translation().z();
+  if (!opt.optimize(50, 2, 2.0)) return false;
+  const Eigen::Isometry3d end = opt.getPose(N - 1);
+  const double yaw = std::atan2(end.linear()(1, 0), end.linear()(0, 0)) * 180.0 / M_PI;
+  std::cout << "  end height before=" << before << " m, after=" << end.translation().z() << " m, yaw=" << yaw
+            << " deg" << std::endl;
+  return std::abs(before) > 4.0 && std::abs(end.translation().z()) < 1.0 && std::abs(yaw) < 0.5;
+}
+
 }  // namespace
 
 int main() {
@@ -372,9 +400,10 @@ int main() {
   ok &= test3_std_descriptor_and_reloc();
   ok &= test4_pgo_and_cauchy_outlier();
   ok &= test5_large_drift_corridor_closure();
+  ok &= test6_gravity_straightens_bent_chain();
 
   if (ok) {
-    std::cout << "ALL 5 TESTS PASSED!" << std::endl;
+    std::cout << "ALL 6 TESTS PASSED!" << std::endl;
     return 0;
   }
   std::cerr << "SOME TESTS FAILED!" << std::endl;

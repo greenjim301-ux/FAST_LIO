@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -74,6 +75,9 @@ class LoopClosureNode {
     if (gravity_align_en_) {
       if (gravity_source_ == "fastlio") {
         sub_grav_ = nh_.subscribe(gravity_topic_, 200, &LoopClosureNode::gravityCallback, this);
+        if (gravity_factor_window_ > 0.0) {
+          sub_up_ = nh_.subscribe("/fast_lio/measured_up", 2000, &LoopClosureNode::measuredUpCallback, this);
+        }
       } else {
         sub_imu_ = nh_.subscribe(imu_topic_, 200, &LoopClosureNode::imuCallback, this);
       }
@@ -137,6 +141,12 @@ class LoopClosureNode {
     // seconds of gravity messages.
     pnh_.param<double>("gravity_update_thresh_deg", gravity_update_thresh_deg_, 0.02);
     pnh_.param<double>("gravity_lock_time", gravity_lock_time_, 0.0);
+    // Roll/pitch constraints from /fast_lio/measured_up, applied in the pose graph optimization (on a loop closure
+    // and when saving). They straighten bends longer than about this many keyframes and ignore shorter ones, where
+    // scan matching is better than the accelerometer. 0 = off. Needs mapping/gravity_calib_sigma in
+    // FAST-LIO. Meant for long tunnels: the accelerometer is only good to 0.2-0.3 deg, so a map that scan matching
+    // already keeps straight gets worse.
+    pnh_.param<double>("gravity_factor_window", gravity_factor_window_, 0.0);
     if (gravity_source_ != "fastlio" && gravity_source_ != "imu") {
       ROS_WARN("[fastlio_loop_closure] Unknown gravity_source '%s', using 'fastlio'.",
                gravity_source_.c_str());
@@ -242,6 +252,68 @@ class LoopClosureNode {
     latest_grav_stamp_ = t;
   }
 
+  void measuredUpCallback(const geometry_msgs::Vector3Stamped::ConstPtr& msg) {
+    const Eigen::Vector3d up(msg->vector.x, msg->vector.y, msg->vector.z);
+    if (!up.allFinite()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(imu_mtx_);
+    measured_up_[msg->header.stamp.toSec()] = up;
+  }
+
+  // Give every keyframe its roll/pitch constraint: the accelerometer readings from halfway to the previous keyframe
+  // until halfway to the next one, averaged in the odom frame. Accelerations cancel out over consecutive keyframes.
+  // Needs graph_mtx_. last_too: also handle the newest keyframe, with the readings so far.
+  void updateGravityFactorsLocked(bool last_too) {
+    std::lock_guard<std::mutex> lock(imu_mtx_);
+    const size_t n = keyframes_.size();
+    for (size_t i = next_gravity_factor_kf_; i < n; ++i) {
+      const bool is_last = i + 1 == n;
+      const double t = keyframes_[i].timestamp;
+      const double t_begin = i == 0 ? t - 1.0 : 0.5 * (keyframes_[i - 1].timestamp + t);
+      const double t_end = is_last ? t + 1.0 : 0.5 * (t + keyframes_[i + 1].timestamp);
+      if (!last_too && (is_last || measured_up_.empty() || odom_rot_.empty() ||
+                        measured_up_.rbegin()->first < t_end || odom_rot_.rbegin()->first < t_end)) {
+        break;  // readings still missing
+      }
+      Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+      double seconds = 0.0;
+      for (auto it = measured_up_.lower_bound(t_begin); it != measured_up_.end() && it->first < t_end; ++it) {
+        const auto rot = odom_rot_.lower_bound(it->first - 1e-3);
+        if (rot == odom_rot_.end() || rot->first > it->first + 1e-3) continue;
+        sum += rot->second * it->second;
+        seconds += 0.1;  // one scan
+      }
+      if (seconds > 0.0 && sum.norm() > 1e-3) {
+        // The odometry chain and these constraints balance out over sigma / odom_rot_sigma keyframes.
+        const double sigma = gravity_factor_window_ * odom_rot_sigma_ / std::sqrt(std::min(seconds, 3.0));
+        optimizer_.setGravityFactor(
+            keyframes_[i].id, keyframes_[i].odom_pose.linear().transpose() * sum.normalized(), sigma);
+      }
+      if (!is_last) {
+        next_gravity_factor_kf_ = i + 1;
+        measured_up_.erase(measured_up_.begin(), measured_up_.lower_bound(t_end));
+        odom_rot_.erase(odom_rot_.begin(), odom_rot_.lower_bound(t_end - 1e-3));
+      }
+    }
+  }
+
+  // Optimize the graph and move the live map -> odom transform along with it. Needs graph_mtx_.
+  bool optimizeGraphLocked() {
+    if (gravity_factor_window_ > 0.0) updateGravityFactorsLocked(false);
+    if (!optimizer_.optimize(pgo_max_iterations_, gicp_params_.num_threads, pgo_cauchy_scale_)) {
+      return false;
+    }
+    for (auto& kf : keyframes_) {
+      kf.opt_pose = optimizer_.getPose(kf.id);
+    }
+    const auto& latest_kf = keyframes_.back();
+    // Update under graph_mtx_ so a concurrent re-leveling cannot interleave.
+    std::lock_guard<std::mutex> lock_t(tf_mtx_);
+    T_map_odom_ = latest_kf.opt_pose * latest_kf.odom_pose.inverse();
+    return true;
+  }
+
   // Rotate map frame so that 'up' (expressed in odom frame) maps to +Z.
   // Applies the change as a global gauge rotation of the whole graph.
   void applyLeveling(const Eigen::Vector3d& up_in_odom, const char* tag, bool log_info = true) {
@@ -341,6 +413,10 @@ class LoopClosureNode {
 
   void odomCallback(const nav_msgs::Odometry::ConstPtr& msg) {
     const Eigen::Isometry3d T_odom_base = fast_lio_lc::odomToIsometry(*msg);
+    if (gravity_factor_window_ > 0.0) {
+      std::lock_guard<std::mutex> lock(imu_mtx_);
+      odom_rot_[msg->header.stamp.toSec()] = T_odom_base.linear();
+    }
     Eigen::Isometry3d T_map_odom_snap;
     {
       std::lock_guard<std::mutex> lock(tf_mtx_);
@@ -801,24 +877,15 @@ class LoopClosureNode {
       }
 
       if (loop_accepted) {
-        Eigen::Isometry3d new_T_map_odom = Eigen::Isometry3d::Identity();
         {
           std::lock_guard<std::mutex> lock(graph_mtx_);
           optimizer_.addLoopEdge(
               accepted_lc.from_id, accepted_lc.to_id,
               accepted_lc.relative_pose, loop_trans_sigma_, loop_rot_sigma_);
 
-          if (optimizer_.optimize(pgo_max_iterations_, gicp_params_.num_threads, pgo_cauchy_scale_)) {
-            for (auto& kf : keyframes_) {
-              kf.opt_pose = optimizer_.getPose(kf.id);
-            }
-            const auto& latest_kf = keyframes_.back();
-            new_T_map_odom = latest_kf.opt_pose * latest_kf.odom_pose.inverse();
+          if (optimizeGraphLocked()) {
             loops_.push_back(accepted_lc);
             last_loop_query_id_ = query_id;
-            // Update under graph_mtx_ so a concurrent re-leveling cannot interleave.
-            std::lock_guard<std::mutex> lock_t(tf_mtx_);
-            T_map_odom_ = new_T_map_odom;
           }
         }
         publishOptimizedPathAndMarkers();
@@ -1049,6 +1116,18 @@ class LoopClosureNode {
         message = "No keyframes recorded yet.";
         return false;
       }
+      if (gravity_factor_window_ > 0.0) {
+        updateGravityFactorsLocked(true);
+        if (optimizer_.numGravityFactors() > 0) {
+          const Eigen::Vector3d before = keyframes_.back().opt_pose.translation();
+          const bool ok = optimizeGraphLocked();
+          ROS_INFO("[fastlio_loop_closure] Gravity constraints on %zu of %zu keyframes %s, last keyframe moved %.2f m.",
+                   optimizer_.numGravityFactors(), keyframes_.size(), ok ? "applied" : "FAILED",
+                   (keyframes_.back().opt_pose.translation() - before).norm());
+        } else {
+          ROS_WARN("[fastlio_loop_closure] gravity_factor_window is set, but no /fast_lio/measured_up was received.");
+        }
+      }
       kfs_copy = keyframes_;
     }
 
@@ -1105,6 +1184,7 @@ class LoopClosureNode {
   ros::Subscriber sub_odom_;
   ros::Subscriber sub_cloud_;
   ros::Subscriber sub_imu_;
+  ros::Subscriber sub_up_;
   ros::Subscriber sub_grav_;
   ros::Publisher pub_corrected_odom_;
   ros::Publisher pub_optimized_path_;
@@ -1194,6 +1274,10 @@ class LoopClosureNode {
   std::string gravity_topic_ = "/fast_lio/gravity";
   double gravity_update_thresh_deg_ = 0.02;
   double gravity_lock_time_ = 0.0;
+  double gravity_factor_window_ = 0.0;
+  std::map<double, Eigen::Vector3d> measured_up_;   // /fast_lio/measured_up by stamp
+  std::map<double, Eigen::Matrix3d> odom_rot_;      // odometry rotation of the same scans
+  size_t next_gravity_factor_kf_ = 0;
   double gravity_accum_corr_deg_ = 0.0;
   double gravity_last_report_deg_ = 0.0;
   bool has_grav_ = false;

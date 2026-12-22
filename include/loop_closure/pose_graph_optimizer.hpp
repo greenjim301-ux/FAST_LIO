@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <map>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
@@ -71,9 +73,33 @@ class PoseGraph3dErrorTerm {
   Eigen::Matrix<double, 6, 6> sqrt_information_;
 };
 
+// Roll/pitch constraint: the map z axis seen from the node must match the measured up direction.
+class GravityErrorTerm {
+ public:
+  GravityErrorTerm(const Eigen::Vector3d& up_body, double weight) : up_body_(up_body), weight_(weight) {}
+
+  template <typename T>
+  bool operator()(const T* const q_ptr, T* residuals_ptr) const {
+    Eigen::Map<const Eigen::Quaternion<T>> q(q_ptr);
+    Eigen::Map<Eigen::Matrix<T, 3, 1>> residuals(residuals_ptr);
+    const Eigen::Matrix<T, 3, 1> up_map(T(0.0), T(0.0), T(1.0));
+    residuals = T(weight_) * (q.conjugate() * up_map - up_body_.cast<T>());
+    return true;
+  }
+
+  static ceres::CostFunction* Create(const Eigen::Vector3d& up_body, double weight) {
+    return new ceres::AutoDiffCostFunction<GravityErrorTerm, 3, 4>(new GravityErrorTerm(up_body, weight));
+  }
+
+ private:
+  Eigen::Vector3d up_body_;
+  double weight_;
+};
+
 class PoseGraphOptimizer {
  public:
   void clear() {
+    gravity_factors_.clear();
     poses_.clear();
     odom_edges_.clear();
     loop_edges_.clear();
@@ -116,6 +142,12 @@ class PoseGraphOptimizer {
     loop_edges_.push_back(makeEdge(from_id, to_id, T_from_to, trans_sigma, rot_sigma));
   }
 
+  // up_body: unit up direction in the node frame. Setting it again replaces the old one.
+  void setGravityFactor(int id, const Eigen::Vector3d& up_body, double sigma_rad) {
+    gravity_factors_[id] = std::make_pair(up_body.normalized(), 1.0 / std::max(1e-4, sigma_rad));
+  }
+
+  size_t numGravityFactors() const { return gravity_factors_.size(); }
   size_t numNodes() const { return poses_.size(); }
   size_t numLoopEdges() const { return loop_edges_.size(); }
 
@@ -217,6 +249,14 @@ class PoseGraphOptimizer {
           it_b->second.p.data(), it_b->second.q.coeffs().data());
     }
 
+    for (const auto& g : gravity_factors_) {
+      auto it = poses_.find(g.first);
+      if (it == poses_.end()) continue;
+      problem.AddResidualBlock(
+          GravityErrorTerm::Create(g.second.first, g.second.second), nullptr,
+          it->second.q.coeffs().data());
+    }
+
     ceres::Solver::Options options;
     options.max_num_iterations = max_iterations;
     options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
@@ -252,6 +292,7 @@ class PoseGraphOptimizer {
   std::map<int, Pose3d> poses_;
   std::vector<PoseGraphEdge> odom_edges_;
   std::vector<PoseGraphEdge> loop_edges_;
+  std::map<int, std::pair<Eigen::Vector3d, double>> gravity_factors_;  // up in node frame, weight
 };
 
 }  // namespace fast_lio_lc
