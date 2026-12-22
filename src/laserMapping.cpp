@@ -456,11 +456,14 @@ bool update_odom_velocity(double lidar_end_time)
     return true;
 }
 
+// Time constant for pulling roll/pitch towards the averaged accelerometer direction, s (0 = off).
+double gravity_level_tau = 0.0;
+
 // Solve the up direction (in the odom frame) and the accelerometer bias together, then freeze both once the up
 // direction is known to gravity_calib_sigma degrees (0 = off). A bias looks like a tilt until the robot has turned,
 // so standing still does not help. Later data is not used: the attitude slowly bends in long corridors, and that
 // would be taken for a bias.
-double gravity_calib_sigma = 0.0;
+double gravity_calib_sigma = 0.2;
 bool gravity_calibrated = false;
 V3D calib_up_world(Zero3d);  // unit vector
 V3D calib_acc_bias(Zero3d);  // in g, IMU frame
@@ -515,7 +518,9 @@ void calibrate_gravity(const MeasureGroup &meas)
                  t_end - first_lidar_time, calib_acc_bias(0) * 1e3, calib_acc_bias(1) * 1e3, calib_acc_bias(2) * 1e3,
                  acos(std::min(1.0, std::max(-1.0, up.dot(-V3D(x_cur.grav[0], x_cur.grav[1], x_cur.grav[2]).normalized())))) * 180.0 / M_PI);
     }
-    // Keep the filter gravity there, otherwise it drifts to explain attitude errors.
+    // Keep the filter gravity there, otherwise it drifts to explain attitude errors. Only with level_with_gravity():
+    // without it nothing corrects those errors, and they turn into position errors instead (10 m in Corridor01).
+    if (gravity_level_tau <= 0.0) return;
     const double g_norm = V3D(x_cur.grav[0], x_cur.grav[1], x_cur.grav[2]).norm();
     x_cur.grav = S2(V3D(-calib_up_world * g_norm));
     auto P = kf.get_P();
@@ -526,8 +531,6 @@ void calibrate_gravity(const MeasureGroup &meas)
     kf.change_P(P);
 }
 
-// Time constant for pulling roll/pitch towards the averaged accelerometer direction, s (0 = off).
-double gravity_level_tau = 0.0;
 double gravity_level_error = 0.0; // rad, before the correction
 
 // Scan matching can bend roll/pitch slowly while being very confident, so a normal Kalman measurement of
@@ -848,13 +851,15 @@ void publish_odometry(const ros::Publisher & pubOdomAftMapped)
 
 void publish_gravity(const ros::Publisher & pubGravity)
 {
-    // Gravity vector estimated by the ESIKF, expressed in camera_init (m/s^2).
+    // Gravity vector in camera_init (m/s^2): the ESIKF estimate, or the calibrated one once there is one.
     geometry_msgs::Vector3Stamped g;
     g.header.stamp = ros::Time().fromSec(lidar_end_time);
     g.header.frame_id = "camera_init";
-    g.vector.x = state_point.grav[0];
-    g.vector.y = state_point.grav[1];
-    g.vector.z = state_point.grav[2];
+    V3D grav(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
+    if (gravity_calibrated) grav = -calib_up_world * grav.norm(); // fixed, so the map is not re-leveled any more
+    g.vector.x = grav(0);
+    g.vector.y = grav(1);
+    g.vector.z = grav(2);
     pubGravity.publish(g);
 }
 
@@ -1092,7 +1097,7 @@ int main(int argc, char** argv)
         ROS_WARN("odom_fusion_en is true, but odom_fusion/extrinsic_R is not set (using Identity).");
     }
     nh.param<double>("odom_fusion/degen_vel_tau", degen_vel_tau, 0.0);
-    nh.param<double>("mapping/gravity_calib_sigma", gravity_calib_sigma, 0.0);
+    nh.param<double>("mapping/gravity_calib_sigma", gravity_calib_sigma, 0.2);
     nh.param<double>("mapping/gravity_level_tau", gravity_level_tau, 0.0);
     nh.param<bool>("mapping/extrinsic_est_en", extrinsic_est_en, true);
     nh.param<bool>("pcd_save/pcd_save_en", pcd_save_en, false);

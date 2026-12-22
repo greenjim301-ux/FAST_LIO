@@ -15,6 +15,7 @@ mapping:
     gyr_cov: 0.1
     b_acc_cov: 0.0001
     b_gyr_cov: 0.0001
+    gravity_calib_sigma: 0.2     # deg, >0: calibrate gravity and accelerometer bias during the first turns, then keep the map leveling fixed
     gravity_level_tau: 0.0       # s, >0: pull roll/pitch towards the averaged accelerometer direction with this time constant
                                  # paused in turns. 0 = off
     fov_degree:    360
