@@ -138,10 +138,9 @@ class LoopClosureNode {
     pnh_.param<std::string>("gravity_topic", gravity_topic_, "/fast_lio/gravity");
     // ESIKF gravity keeps converging while the robot moves (often 1-2 min), so by
     // default the graph is re-leveled whenever the estimate changes by more than
-    // gravity_update_thresh_deg. gravity_lock_time > 0 freezes it after that many
-    // seconds of gravity messages.
+    // gravity_update_thresh_deg. With mapping/gravity_calib_sigma in FAST-LIO it stops
+    // changing once calibrated.
     pnh_.param<double>("gravity_update_thresh_deg", gravity_update_thresh_deg_, 0.02);
-    pnh_.param<double>("gravity_lock_time", gravity_lock_time_, 0.0);
     // Roll/pitch constraints from /fast_lio/measured_up, applied in the pose graph optimization (on a loop closure
     // and when saving). They straighten bends longer than about this many keyframes and ignore shorter ones, where
     // scan matching is better than the accelerometer. 0 = off. Needs mapping/gravity_calib_sigma in
@@ -250,13 +249,8 @@ class LoopClosureNode {
       return;
     }
     std::lock_guard<std::mutex> lock(imu_mtx_);
-    const double t = msg->header.stamp.toSec();
-    if (!has_grav_) {
-      first_grav_stamp_ = t;
-      has_grav_ = true;
-    }
+    has_grav_ = true;
     latest_grav_ = g;
-    latest_grav_stamp_ = t;
   }
 
   void measuredUpCallback(const geometry_msgs::Vector3Stamped::ConstPtr& msg) {
@@ -382,7 +376,6 @@ class LoopClosureNode {
     // fastlio source: level at the first estimate, then follow the converging
     // ESIKF gravity with global graph rotations.
     Eigen::Vector3d g;
-    double elapsed = 0.0;
     {
       std::lock_guard<std::mutex> lock(imu_mtx_);
       if (!has_grav_) {
@@ -391,30 +384,22 @@ class LoopClosureNode {
         return;
       }
       g = latest_grav_;
-      elapsed = latest_grav_stamp_ - first_grav_stamp_;
     }
     const Eigen::Vector3d up = (-g).normalized();  // grav points down in camera_init
     const Eigen::Vector3d up_applied = R_level_applied_.transpose() * Eigen::Vector3d::UnitZ();
     const double diff_deg =
         std::acos(std::max(-1.0, std::min(1.0, up.dot(up_applied)))) * 180.0 / M_PI;
-    const bool lock_now = gravity_lock_time_ > 0.0 && elapsed >= gravity_lock_time_;
 
     if (!gravity_provisional_) {
       applyLeveling(up, "fastlio initial");
       gravity_provisional_ = true;
       gravity_last_report_deg_ = 0.0;
-    } else if (lock_now) {
-      applyLeveling(up, "fastlio locked");
     } else if (diff_deg >= gravity_update_thresh_deg_) {
       gravity_accum_corr_deg_ += diff_deg;
       // Log at INFO every ~0.1 deg of accumulated correction to avoid spam.
       const bool log_info = gravity_accum_corr_deg_ - gravity_last_report_deg_ >= 0.1;
       if (log_info) gravity_last_report_deg_ = gravity_accum_corr_deg_;
       applyLeveling(up, "fastlio update", log_info);
-    }
-    if (lock_now) {
-      gravity_initialized_.store(true);
-      sub_grav_.shutdown();
     }
   }
 
@@ -1324,7 +1309,6 @@ class LoopClosureNode {
   std::string gravity_source_ = "fastlio";
   std::string gravity_topic_ = "/fast_lio/gravity";
   double gravity_update_thresh_deg_ = 0.02;
-  double gravity_lock_time_ = 0.0;
   double gravity_factor_window_ = 0.0;
   bool axial_feature_en_ = false;
   double axial_trans_sigma_ = 0.2;
@@ -1336,8 +1320,6 @@ class LoopClosureNode {
   double gravity_accum_corr_deg_ = 0.0;
   double gravity_last_report_deg_ = 0.0;
   bool has_grav_ = false;
-  double first_grav_stamp_ = 0.0;
-  double latest_grav_stamp_ = 0.0;
   Eigen::Vector3d latest_grav_ = Eigen::Vector3d::Zero();
   bool gravity_provisional_ = false;
   Eigen::Matrix3d R_level_applied_ = Eigen::Matrix3d::Identity();

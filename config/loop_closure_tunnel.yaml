@@ -8,7 +8,6 @@ gravity_align_en: true
 gravity_source: "fastlio"         # same leveling defaults as loop_closure_outdoor.yaml
 gravity_topic: "/fast_lio/gravity"
 gravity_update_thresh_deg: 0.02
-gravity_lock_time: 0.0
 gravity_factor_window: 20.0      # keyframes; straightens slow roll/pitch bends. Needs mapping/gravity_calib_sigma: 0.2 in FAST-LIO
 map_frame: "map"
 odom_frame: "camera_init"
