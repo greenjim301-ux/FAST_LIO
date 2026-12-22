@@ -73,6 +73,12 @@ pcm_max_kf_gap: 25
 pcm_max_trans_err: 1.5
 pcm_max_rot_err_deg: 8.0
 
+# Loops inside the tunnel: walls from scan matching, position along the tunnel from niches, cabinets, etc.
+axial_feature_en: true
+axial_max_shift: 8.0             # m
+axial_trans_sigma: 0.2           # m
+axial_max_cycle_err: 0.75        # m, between the two hits that confirm a loop
+
 map_publish_rate_hz: 0.2
 grid_resolution: 0.10
 grid_z_min: 0.20

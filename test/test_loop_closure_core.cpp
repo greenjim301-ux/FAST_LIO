@@ -12,6 +12,7 @@
 #include <pcl/point_types.h>
 
 #include "loop_closure/gicp_helper.hpp"
+#include "loop_closure/axial_feature_align.hpp"
 #include "loop_closure/pose_graph_optimizer.hpp"
 #include "loop_closure/std_descriptor.hpp"
 #include "loop_closure/types.hpp"
@@ -391,6 +392,43 @@ bool test6_gravity_straightens_bent_chain() {
   return std::abs(before) > 4.0 && std::abs(end.translation().z()) < 1.0 && std::abs(yaw) < 0.5;
 }
 
+// Tunnel 5 m wide and 4 m high; boxes stand out of one wall at the given positions along x.
+small_gicp::PointCloud makeTunnel(double x0, double x1, const std::vector<double>& boxes, unsigned seed) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<double> noise(0.0, 0.02);
+  std::vector<Eigen::Vector4d> pts;
+  auto add = [&](double x, double y, double z) {
+    pts.emplace_back(x + noise(rng), y + noise(rng), z + noise(rng), 1.0);
+  };
+  for (double x = x0; x < x1; x += 0.15) {
+    for (double z = 0.0; z <= 4.0; z += 0.15) { add(x, -2.5, z); add(x, 2.5, z); }
+    for (double y = -2.5; y <= 2.5; y += 0.15) { add(x, y, 0.0); add(x, y, 4.0); }
+  }
+  for (const double b : boxes) {
+    for (double u = 0.0; u <= 2.0; u += 0.15) {
+      for (double z = 0.5; z <= 2.5; z += 0.15) add(b + u, 3.7, z);
+      for (double y = 2.6; y <= 3.7; y += 0.15) { add(b + u, y, 0.5); add(b + u, y, 2.5); }
+    }
+  }
+  return small_gicp::PointCloud(pts);
+}
+
+bool test7_axial_features() {
+  std::cout << "\n[Test 7] Shift along a tunnel from features..." << std::endl;
+  const Eigen::Vector3d ax = Eigen::Vector3d::UnitX();
+  const Eigen::Vector3d up = Eigen::Vector3d::UnitZ();
+  const auto I = Eigen::Isometry3d::Identity();
+  const auto niche = fast_lio_lc::alignAxialFeatures(
+      makeTunnel(-14, 14, {1.0}, 1), makeTunnel(-14, 14, {-4.2}, 2), I, ax, up);
+  const auto plain = fast_lio_lc::alignAxialFeatures(makeTunnel(-14, 14, {}, 3), makeTunnel(-14, 14, {}, 4), I, ax, up);
+  const auto repeated = fast_lio_lc::alignAxialFeatures(
+      makeTunnel(-14, 14, {-11, -7, -3, 1, 5, 9}, 5), makeTunnel(-14, 14, {-10, -6, -2, 2, 6, 10}, 6), I, ax, up);
+  std::cout << "  niche ok=" << niche.ok << " shift=" << niche.shift << " (5.2) score=" << niche.score
+            << " second=" << niche.second << " | plain ok=" << plain.ok << " | repeated ok=" << repeated.ok
+            << " second=" << repeated.second << std::endl;
+  return niche.ok && std::abs(niche.shift - 5.2) < 0.25 && !plain.ok && !repeated.ok;
+}
+
 }  // namespace
 
 int main() {
@@ -401,9 +439,10 @@ int main() {
   ok &= test4_pgo_and_cauchy_outlier();
   ok &= test5_large_drift_corridor_closure();
   ok &= test6_gravity_straightens_bent_chain();
+  ok &= test7_axial_features();
 
   if (ok) {
-    std::cout << "ALL 6 TESTS PASSED!" << std::endl;
+    std::cout << "ALL 7 TESTS PASSED!" << std::endl;
     return 0;
   }
   std::cerr << "SOME TESTS FAILED!" << std::endl;

@@ -37,6 +37,7 @@
 #include <visualization_msgs/MarkerArray.h>
 
 #include "loop_closure/gicp_helper.hpp"
+#include "loop_closure/axial_feature_align.hpp"
 #include "loop_closure/pose_graph_optimizer.hpp"
 #include "loop_closure/std_descriptor.hpp"
 #include "loop_closure/types.hpp"
@@ -212,6 +213,12 @@ class LoopClosureNode {
     pnh_.param<double>("pcm_max_trans_err", pcm_max_trans_err_, 1.2);
     pnh_.param<double>("pcm_max_rot_err_deg", pcm_max_rot_err_deg_, 6.0);
     std_params_.num_threads = std::max(1, gicp_params_.num_threads);
+
+    // Where the walls match but the position along a tunnel is open, get it from niches and other features.
+    pnh_.param<bool>("axial_feature_en", axial_feature_en_, false);
+    pnh_.param<double>("axial_max_shift", axial_params_.max_shift, 8.0);
+    pnh_.param<double>("axial_trans_sigma", axial_trans_sigma_, 0.2);
+    pnh_.param<double>("axial_max_cycle_err", axial_max_cycle_err_, 0.75);
 
     pnh_.param<double>("map_publish_rate_hz", map_publish_rate_hz_, 0.25);
     pnh_.param<double>("grid_resolution", grid_resolution_, 0.1);
@@ -597,6 +604,44 @@ class LoopClosureNode {
         gicp_params_.num_neighbors);
   }
 
+  // Walls are matched by T_cand_query, but the position along the tunnel is not observable in it. Replace that part.
+  bool alignAlongTunnel(int cand_id, int query_id, const Eigen::Isometry3d& T_init, Eigen::Isometry3d& T_cand_query) {
+    small_gicp::PointCloud::Ptr target;
+    small_gicp::PointCloud::Ptr source;
+    Eigen::Vector3d axis;
+    Eigen::Vector3d up;
+    {
+      std::lock_guard<std::mutex> lock(graph_mtx_);
+      const int last = static_cast<int>(keyframes_.size()) - 1;
+      const auto& a = keyframes_[std::max(0, cand_id - 4)].opt_pose;
+      const auto& b = keyframes_[std::min(last, cand_id + 4)].opt_pose;
+      axis = b.translation() - a.translation();
+      if (axis.norm() < 4.0) {
+        return false;  // turning on the spot: no tunnel direction
+      }
+      const Eigen::Matrix3d R_inv = keyframes_[cand_id].opt_pose.linear().transpose();
+      axis = R_inv * axis.normalized();
+      up = R_inv * Eigen::Vector3d::UnitZ();
+      target = buildSubmapLocked(cand_id, 0.15, false);
+      source = buildSubmapLocked(query_id, 0.15, false);
+    }
+    if (!target || !source) {
+      return false;
+    }
+    // The matching slides freely along the axis: start from the current graph there.
+    Eigen::Isometry3d T = T_cand_query;
+    T.translation() += axis * axis.dot(T_init.translation() - T.translation());
+    const auto r = fast_lio_lc::alignAxialFeatures(*target, *source, T, axis, up, axial_params_);
+    ROS_DEBUG("[LoopAxial] %d<->%d %s shift=%.2f score=%.2f second=%.2f features=%d/%d", cand_id, query_id,
+              r.ok ? "ok" : "rejected", r.shift, r.score, r.second, r.target_features, r.source_features);
+    if (!r.ok) {
+      return false;
+    }
+    T.translation() += axis * r.shift;
+    T_cand_query = T;
+    return true;
+  }
+
   void loopWorker() {
     ros::Rate rate(std::max(0.2, loop_detect_rate_hz_));
     int last_seen_kf_count = 0;
@@ -754,6 +799,7 @@ class LoopClosureNode {
           *query_submap_cov, gicp_params_.num_neighbors, std::max(1, gicp_params_.num_threads));
 
       bool loop_accepted = false;
+      double accepted_trans_sigma = loop_trans_sigma_;
       fast_lio_lc::LoopConstraint accepted_lc;
 
       for (const auto& cand : candidates) {
@@ -768,13 +814,15 @@ class LoopClosureNode {
 
         auto target_vmap = fast_lio_lc::buildGaussianVoxelMap(
             *target_submap_cov, gicp_params_.voxel_resolution);
-        const auto res = fast_lio_lc::alignVGICP(
+        auto res = fast_lio_lc::alignVGICP(
             *target_vmap, *query_submap_cov, cand.T_cand_query_init, gicp_params_);
 
-        if (!res.converged ||
-            res.inlier_ratio < loop_min_inlier_ratio_ ||
-            res.rmse > loop_max_rmse_ ||
-            res.is_degenerate) {
+        const bool match_ok = res.converged && res.inlier_ratio >= loop_min_inlier_ratio_ &&
+                              res.rmse <= loop_max_rmse_;
+        const bool axial = axial_feature_en_ && match_ok && res.is_degenerate && cand.source == "RS" &&
+                           alignAlongTunnel(cand.cand_id, query_id, cand.T_cand_query_init, res.T_target_source);
+        const std::string source = axial ? "AXIAL" : cand.source;
+        if (!match_ok || (res.is_degenerate && !axial)) {
           ROS_DEBUG("[LoopReject %s] %d<->%d conv=%d inlier=%.2f rmse=%.3f minEig=%.1f cond=%.1f degen=%d",
                     cand.source.c_str(), cand.cand_id, query_id,
                     static_cast<int>(res.converged), res.inlier_ratio, res.rmse,
@@ -813,10 +861,10 @@ class LoopClosureNode {
         // 2-Hit Pairwise Consistency (PCM) for STD loops or large corrections
         bool pcm_confirmed = true;
         if (pcm_enable_ &&
-            (cand.source == "STD" || loop_corr.first >= 2.0 || loop_corr.second >= 5.0)) {
+            (axial || cand.source == "STD" || loop_corr.first >= 2.0 || loop_corr.second >= 5.0)) {
           pcm_confirmed = false;
           for (const auto& p : pending_loops_) {
-            if (p.query_id == query_id ||
+            if (p.query_id == query_id || p.axial != axial ||
                 std::abs(query_id - p.query_id) > pcm_max_kf_gap_ ||
                 std::abs(cand.cand_id - p.cand_id) > pcm_max_kf_gap_) {
               continue;
@@ -826,10 +874,10 @@ class LoopClosureNode {
             const Eigen::Isometry3d T_cycle =
                 (p.T_cand_query * T_odom_q).inverse() * (T_odom_c * res.T_target_source);
             const auto cyc_err = fast_lio_lc::poseDiffNorm(T_cycle, Eigen::Isometry3d::Identity());
-            if (cyc_err.first <= pcm_max_trans_err_ && cyc_err.second <= pcm_max_rot_err_deg_) {
+            if (cyc_err.first <= (axial ? axial_max_cycle_err_ : pcm_max_trans_err_) && cyc_err.second <= pcm_max_rot_err_deg_) {
               pcm_confirmed = true;
               ROS_INFO("[LoopPCM Confirmed %s] %d<->%d matched prior %d<->%d (cyc=%.2fm, %.2fdeg)",
-                       cand.source.c_str(), cand.cand_id, query_id,
+                       source.c_str(), cand.cand_id, query_id,
                        p.cand_id, p.query_id, cyc_err.first, cyc_err.second);
               break;
             }
@@ -838,6 +886,7 @@ class LoopClosureNode {
             PendingLoop pl;
             pl.cand_id = cand.cand_id;
             pl.query_id = query_id;
+            pl.axial = axial;
             pl.T_cand_query = res.T_target_source;
             pl.cand_odom = T_cand_odom;
             pl.query_odom = T_query_odom;
@@ -846,7 +895,7 @@ class LoopClosureNode {
               pending_loops_.pop_front();
             }
             ROS_INFO("[LoopPending %s] %d<->%d awaiting PCM confirmation (corr=%.2fm, %.1fdeg)",
-                     cand.source.c_str(), cand.cand_id, query_id,
+                     source.c_str(), cand.cand_id, query_id,
                      loop_corr.first, loop_corr.second);
             continue;
           }
@@ -868,10 +917,11 @@ class LoopClosureNode {
         accepted_lc.rmse = res.rmse;
         accepted_lc.min_trans_eig = res.min_trans_eig;
         accepted_lc.trans_cond_ratio = res.trans_cond_ratio;
+        accepted_trans_sigma = axial ? axial_trans_sigma_ : loop_trans_sigma_;
         loop_accepted = true;
 
         ROS_INFO("[LoopAccepted %s] %d <-> %d | inlier=%.2f rmse=%.3f minEig=%.1f cond=%.1f (%.1f ms)",
-                 cand.source.c_str(), cand.cand_id, query_id,
+                 source.c_str(), cand.cand_id, query_id,
                  res.inlier_ratio, res.rmse, res.min_trans_eig, res.trans_cond_ratio, res.elapsed_ms);
         break;
       }
@@ -881,7 +931,7 @@ class LoopClosureNode {
           std::lock_guard<std::mutex> lock(graph_mtx_);
           optimizer_.addLoopEdge(
               accepted_lc.from_id, accepted_lc.to_id,
-              accepted_lc.relative_pose, loop_trans_sigma_, loop_rot_sigma_);
+              accepted_lc.relative_pose, accepted_trans_sigma, loop_rot_sigma_);
 
           if (optimizeGraphLocked()) {
             loops_.push_back(accepted_lc);
@@ -1232,6 +1282,7 @@ class LoopClosureNode {
   double pcm_max_rot_err_deg_ = 6.0;
 
   struct PendingLoop {
+    bool axial = false;
     int cand_id = -1;
     int query_id = -1;
     Eigen::Isometry3d T_cand_query = Eigen::Isometry3d::Identity();
@@ -1275,6 +1326,10 @@ class LoopClosureNode {
   double gravity_update_thresh_deg_ = 0.02;
   double gravity_lock_time_ = 0.0;
   double gravity_factor_window_ = 0.0;
+  bool axial_feature_en_ = false;
+  double axial_trans_sigma_ = 0.2;
+  double axial_max_cycle_err_ = 0.75;
+  fast_lio_lc::AxialAlignParams axial_params_;
   std::map<double, Eigen::Vector3d> measured_up_;   // /fast_lio/measured_up by stamp
   std::map<double, Eigen::Matrix3d> odom_rot_;      // odometry rotation of the same scans
   size_t next_gravity_factor_kf_ = 0;
