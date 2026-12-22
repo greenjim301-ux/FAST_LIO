@@ -15,6 +15,8 @@ mapping:
     gyr_cov: 0.1
     b_acc_cov: 0.0001
     b_gyr_cov: 0.0001
+    gravity_level_tau: 0.0       # s, >0: pull roll/pitch towards the averaged accelerometer direction with this time constant
+                                 # paused in turns. 0 = off
     fov_degree:    360
     det_range:     100.0
     extrinsic_est_en:  false      # true: enable the online estimation of IMU-LiDAR extrinsic
@@ -36,6 +38,11 @@ pcd_save:
 
 odom_fusion:
     odom_topic: "/odom"
+    before_lidar: false          # true: fuse the odom velocity before the lidar update instead of after it
+    degen_ratio_thresh: 0.0      # >0: ignore the lidar along its weakest translation direction when that direction's
+                                 # share of the plane-normal information (0..0.33) is below this value. 0 = off
+    degen_vel_tau: 0.0           # >0: on those scans pull the velocity along that direction to the odom with this
+                                 # time constant (s). 0 = normal filter gain
     # Base (wheel odometry) -> Mid-360 IMU extrinsic: p_imu = R * p_base + T
     # Estimated from M3DGR Corridor02_mid360.bag (pitch -27.91 deg, roll -0.97 deg, yaw +4.20 deg,
     # lever arm p_imu_in_base = [0.361, 0.137, 0.645] m). Replace with real-vehicle calibration on deployment.

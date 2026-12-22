@@ -45,6 +45,7 @@
 #include <Eigen/Core>
 #include "IMU_Processing.hpp"
 #include <nav_msgs/Odometry.h>
+#include <std_msgs/Float64MultiArray.h>
 #include <nav_msgs/Path.h>
 #include <visualization_msgs/Marker.h>
 #include <pcl_conversions/pcl_conversions.h>
@@ -147,6 +148,17 @@ string odom_topic = "/odom";
 vector<double> odom_extrinT;
 vector<double> odom_extrinR;
 M3D odom_R_imu_base(Eye3d);
+// Fuse the odom velocity into the prediction, before the lidar update (default: after it).
+bool odom_before_lidar = false;
+// Drop the lidar constraint along the weakest translation direction when its share of the
+// plane-normal information is below this value (range 0..1/3, 0 = off).
+double degen_ratio_thresh = 0.0;
+bool odom_used_this_scan = false;
+bool lidar_degenerate = false;
+double degen_min_ratio = 0.0;
+V3D degen_dir_world(Zero3d);
+double last_timestamp_odom = -1.0;
+V3D odom_vel_imu(Zero3d); // last fused odom velocity, in the IMU frame
 V3D odom_t_imu_base(Zero3d);
 
 void SigHandle(int sig)
@@ -376,12 +388,17 @@ void odom_cbk(const nav_msgs::Odometry::ConstPtr &msg_in)
 {
     mtx_buffer.lock();
     odom_buffer.push_back(msg_in);
+    last_timestamp_odom = msg_in->header.stamp.toSec();
     mtx_buffer.unlock();
 }
 
-void update_odom_velocity(double lidar_end_time)
+// Time constant for pulling the velocity along the degenerate direction towards the odom, s (0 = normal gain).
+double degen_vel_tau = 0.0;
+
+// Returns true if an odom velocity close enough in time was fused.
+bool update_odom_velocity(double lidar_end_time)
 {
-    if (!odom_fusion_en) return;
+    if (!odom_fusion_en) return false;
     nav_msgs::Odometry::ConstPtr best_odom = nullptr;
     double min_dt = 0.1;
     mtx_buffer.lock();
@@ -400,12 +417,14 @@ void update_odom_velocity(double lidar_end_time)
     }
     mtx_buffer.unlock();
 
-    if (!best_odom) return;
+    if (!best_odom) return false;
 
     V3D v_base(best_odom->twist.twist.linear.x, best_odom->twist.twist.linear.y, best_odom->twist.twist.linear.z);
     V3D w_base(best_odom->twist.twist.angular.x, best_odom->twist.twist.angular.y, best_odom->twist.twist.angular.z);
     V3D p_imu_in_base = -odom_R_imu_base.transpose() * odom_t_imu_base;
     V3D v_imu_local = odom_R_imu_base * (v_base + w_base.cross(p_imu_in_base));
+
+    odom_vel_imu = v_imu_local;
 
     state_ikfom x_cur = kf.get_x();
     V3D v_meas_world = x_cur.rot.toRotationMatrix() * v_imu_local;
@@ -415,6 +434,17 @@ void update_odom_velocity(double lidar_end_time)
     Eigen::Matrix<double, 3, 23> H = Eigen::Matrix<double, 3, 23>::Zero();
     H.block<3, 3>(0, 12) = Eigen::Matrix3d::Identity();
     Eigen::Matrix3d R_v = Eigen::Matrix3d::Identity() * 0.01; // sigma_v = 0.1 m/s
+    if (degen_vel_tau > 0.0 && lidar_degenerate)
+    {
+        // Only the odom observes this direction, but a small attitude or accelerometer bias error keeps pulling the
+        // velocity away and the filter is too sure of it. Widen its variance to get at least the requested gain.
+        // lidar_degenerate and degen_dir_world come from the previous scan when fusing before the lidar.
+        const double gain = 1.0 - exp(-0.1 / degen_vel_tau); // scans are 0.1 s apart
+        const double var_min = gain / (1.0 - gain) * R_v(0, 0);
+        const double var = degen_dir_world.dot(P.block<3, 3>(12, 12) * degen_dir_world);
+        if (var < var_min)
+            P.block<3, 3>(12, 12) += (var_min - var) * degen_dir_world * degen_dir_world.transpose();
+    }
     Eigen::Matrix3d S = H * P * H.transpose() + R_v;
     Eigen::Matrix<double, 23, 3> K = P * H.transpose() * S.inverse();
     Eigen::Matrix<double, 23, 1> dx = K * innov;
@@ -423,6 +453,62 @@ void update_odom_velocity(double lidar_end_time)
     P = (Eigen::Matrix<double, 23, 23>::Identity() - K * H) * P;
     kf.change_x(x_cur);
     kf.change_P(P);
+    return true;
+}
+
+// Time constant for pulling roll/pitch towards the averaged accelerometer direction, s (0 = off).
+double gravity_level_tau = 0.0;
+double gravity_level_error = 0.0; // rad, before the correction
+
+// Scan matching can bend roll/pitch slowly while being very confident, so a normal Kalman measurement of
+// gravity would be ignored. Track the up direction from gyro + raw accelerometer instead, and remove the
+// attitude error at a fixed rate. Yaw is not touched.
+// Runs on every scan, so the attitude is already level when the lidar becomes degenerate.
+// Pause in turns, where the centripetal acceleration tilts the measured direction.
+void level_with_gravity(const MeasureGroup &meas)
+{
+    static V3D up_imu(Zero3d);
+    static double last_time = -1.0;
+    const double accel_tau = 5.0; // averages out the gait and short accelerations
+    const double max_turn_rate = 0.1; // rad/s
+    if (gravity_level_tau <= 0.0) return;
+    state_ikfom x_cur = kf.get_x();
+    const V3D up_world = -V3D(x_cur.grav[0], x_cur.grav[1], x_cur.grav[2]).normalized();
+    const V3D gyro_bias(x_cur.bg);
+    V3D gyr_mean(Zero3d);
+    for (const auto &imu : meas.imu)
+        gyr_mean += V3D(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
+    if (!meas.imu.empty()) gyr_mean /= double(meas.imu.size());
+    const bool turning = fabs((gyr_mean - gyro_bias).dot(x_cur.rot.conjugate() * up_world)) > max_turn_rate;
+    double scan_dt = 0.0;
+    for (const auto &imu : meas.imu)
+    {
+        const double t = imu->header.stamp.toSec();
+        const V3D acc(imu->linear_acceleration.x, imu->linear_acceleration.y, imu->linear_acceleration.z);
+        const V3D gyr(imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
+        const double dt = t - last_time;
+        if (last_time < 0.0 || dt > 0.5) up_imu = x_cur.rot.conjugate() * up_world;
+        else if (dt > 0.0)
+        {
+            up_imu = Exp(V3D(gyro_bias - gyr), dt) * up_imu;
+            if (!turning) up_imu = (up_imu + dt / accel_tau * (acc.normalized() - up_imu)).normalized();
+            scan_dt += dt;
+        }
+        last_time = std::max(last_time, t);
+    }
+    const V3D up_est = x_cur.rot * up_imu;
+    const V3D axis = up_est.cross(up_world);
+    gravity_level_error = atan2(axis.norm(), up_est.dot(up_world));
+    if (turning || axis.norm() < 1e-9 || scan_dt <= 0.0) return;
+    const double gain = std::min(1.0, scan_dt / gravity_level_tau);
+    const M3D dR = Exp(V3D(axis.normalized() * gravity_level_error * gain), 1.0);
+    const V3D vel = dR * V3D(x_cur.vel);
+    // Multiply quaternions and normalize: the filter never normalizes its quaternion, and converting it to a
+    // matrix and back amplifies the norm error every scan until the heading jumps.
+    const Eigen::Quaterniond q_cur(x_cur.rot.coeffs());
+    x_cur.rot = SO3((Eigen::Quaterniond(dR) * q_cur).normalized());
+    for (int i = 0; i < 3; i++) x_cur.vel[i] = vel(i);
+    kf.change_x(x_cur);
 }
 
 double lidar_mean_scantime = 0.0;
@@ -464,6 +550,14 @@ bool sync_packages(MeasureGroup &meas)
     }
 
     if (last_timestamp_imu < lidar_end_time)
+    {
+        return false;
+    }
+
+    // The odom can arrive later than the IMU. Wait for it, or this scan is processed without a velocity.
+    // Give up once the IMU is 0.2 s ahead, and do not wait at all if the odom stopped more than 0.5 s ago.
+    if (odom_fusion_en && last_timestamp_odom < lidar_end_time &&
+        last_timestamp_odom > lidar_end_time - 0.5 && last_timestamp_imu < lidar_end_time + 0.2)
     {
         return false;
     }
@@ -794,6 +888,20 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
     ekfom_data.h_x = MatrixXd::Zero(effct_feat_num, 12); //23
     ekfom_data.h.resize(effct_feat_num);
 
+    /*** Find the translation direction that the plane normals constrain least ***/
+    M3D normal_info(Zero3d.asDiagonal());
+    for (int i = 0; i < effct_feat_num; i++)
+    {
+        const PointType &norm_p = corr_normvect->points[i];
+        V3D n(norm_p.x, norm_p.y, norm_p.z);
+        normal_info += n * n.transpose();
+    }
+    Eigen::SelfAdjointEigenSolver<M3D> normal_eig(normal_info);
+    degen_min_ratio = normal_eig.eigenvalues()(0) / normal_info.trace();
+    degen_dir_world = normal_eig.eigenvectors().col(0);
+    // Without a velocity for this scan the direction would be left to the IMU alone, so keep the lidar.
+    lidar_degenerate = odom_used_this_scan && degen_min_ratio < degen_ratio_thresh;
+
     for (int i = 0; i < effct_feat_num; i++)
     {
         const PointType &laser_p  = laserCloudOri->points[i];
@@ -823,6 +931,10 @@ void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_
 
         /*** Measuremnt: distance to the closest surface/corner ***/
         ekfom_data.h(i) = -norm_p.intensity;
+    }
+    if (lidar_degenerate)
+    {
+        ekfom_data.h_x.leftCols<3>() -= (ekfom_data.h_x.leftCols<3>() * degen_dir_world).eval() * degen_dir_world.transpose();
     }
     solve_time += omp_get_wtime() - solve_start_;
 }
@@ -864,6 +976,13 @@ int main(int argc, char** argv)
     nh.param<string>("odom_fusion/odom_topic", odom_topic, "/odom");
     nh.param<vector<double>>("odom_fusion/extrinsic_T", odom_extrinT, vector<double>());
     nh.param<vector<double>>("odom_fusion/extrinsic_R", odom_extrinR, vector<double>());
+    nh.param<bool>("odom_fusion/before_lidar", odom_before_lidar, false);
+    nh.param<double>("odom_fusion/degen_ratio_thresh", degen_ratio_thresh, 0.0);
+    if (degen_ratio_thresh > 0.0 && !odom_before_lidar)
+    {
+        ROS_WARN("odom_fusion/degen_ratio_thresh needs odom_fusion/before_lidar, enabling it.");
+        odom_before_lidar = true;
+    }
     if (odom_extrinT.size() == 3)
     {
         odom_t_imu_base << VEC_FROM_ARRAY(odom_extrinT);
@@ -876,6 +995,8 @@ int main(int argc, char** argv)
     {
         ROS_WARN("odom_fusion_en is true, but odom_fusion/extrinsic_R is not set (using Identity).");
     }
+    nh.param<double>("odom_fusion/degen_vel_tau", degen_vel_tau, 0.0);
+    nh.param<double>("mapping/gravity_level_tau", gravity_level_tau, 0.0);
     nh.param<bool>("mapping/extrinsic_est_en", extrinsic_est_en, true);
     nh.param<bool>("pcd_save/pcd_save_en", pcd_save_en, false);
     nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
@@ -936,7 +1057,7 @@ int main(int argc, char** argv)
         nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
         nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
     ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
-    ros::Subscriber sub_odom = nh.subscribe(odom_topic, 200000, odom_cbk);
+    ros::Subscriber sub_odom = nh.subscribe(odom_topic, 200000, odom_cbk, ros::TransportHints().tcpNoDelay());
     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
             ("/cloud_registered", 100000);
     ros::Publisher pubLaserCloudFull_body = nh.advertise<sensor_msgs::PointCloud2>
@@ -951,6 +1072,13 @@ int main(int argc, char** argv)
             ("/path", 100000);
     ros::Publisher pubGravity       = nh.advertise<geometry_msgs::Vector3Stamped>
             ("/fast_lio/gravity", 1000);
+    // [0] lidar_end_time [1] degenerate [2] min_ratio [3-5] weakest direction in IMU frame [6] odom_used
+    // Along the base forward axis: [7] predicted velocity [8] velocity before the lidar update [9] final velocity
+    // [10] odom velocity [11] predicted velocity sigma [12] position step by odom [13] position step by lidar
+    // [14-16] accelerometer bias [17-19] gravity in IMU frame [20-22] rotation by the lidar update, IMU frame (rad)
+    // [23] roll/pitch error against the accelerometer (rad)
+    ros::Publisher pubDegeneracy    = nh.advertise<std_msgs::Float64MultiArray>
+            ("/fast_lio/degeneracy", 1000);
 //------------------------------------------------------------------------------------------------------
     signal(SIGINT, SigHandle);
     ros::Rate rate(5000);
@@ -1050,9 +1178,35 @@ int main(int argc, char** argv)
             /*** iterated state estimation ***/
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
+            const state_ikfom x_pred = kf.get_x();
+            const V3D fwd_imu = odom_R_imu_base.col(0);
+            const V3D fwd_pred = x_pred.rot * fwd_imu;
+            const double vel_sigma = sqrt(fwd_pred.dot(kf.get_P().block<3, 3>(12, 12) * fwd_pred));
+            odom_used_this_scan = odom_before_lidar && update_odom_velocity(Measures.lidar_end_time);
+            const state_ikfom x_prior = kf.get_x();
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
-            update_odom_velocity(Measures.lidar_end_time);
+            const state_ikfom x_lidar = kf.get_x();
+            if (!odom_before_lidar) odom_used_this_scan = update_odom_velocity(Measures.lidar_end_time);
+            level_with_gravity(Measures);
             state_point = kf.get_x();
+            {
+                V3D dir_imu = state_point.rot.conjugate() * degen_dir_world;
+                std_msgs::Float64MultiArray degen_msg;
+                degen_msg.data = {lidar_end_time, double(lidar_degenerate), degen_min_ratio,
+                                  dir_imu(0), dir_imu(1), dir_imu(2), double(odom_used_this_scan)};
+                const V3D g_imu = state_point.rot.conjugate() * V3D(state_point.grav[0], state_point.grav[1], state_point.grav[2]);
+                const V3D rot_lidar = Log(M3D((x_prior.rot.conjugate() * x_lidar.rot).toRotationMatrix()));
+                const V3D ba(state_point.ba);
+                for (double v : {fwd_pred.dot(V3D(x_pred.vel)), fwd_pred.dot(V3D(x_prior.vel)),
+                                 (state_point.rot * fwd_imu).dot(V3D(state_point.vel)),
+                                 fwd_imu.dot(odom_vel_imu), vel_sigma,
+                                 fwd_pred.dot(V3D(x_prior.pos) - V3D(x_pred.pos)),
+                                 fwd_pred.dot(V3D(x_lidar.pos) - V3D(x_prior.pos)),
+                                 ba(0), ba(1), ba(2), g_imu(0), g_imu(1), g_imu(2),
+                                 rot_lidar(0), rot_lidar(1), rot_lidar(2), gravity_level_error})
+                    degen_msg.data.push_back(v);
+                pubDegeneracy.publish(degen_msg);
+            }
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
             geoQuat.x = state_point.rot.coeffs()[0];
