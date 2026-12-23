@@ -219,6 +219,7 @@ class LoopClosureNode {
     // Where the walls match but the position along a tunnel is open, get it from niches and other features.
     pnh_.param<bool>("axial_feature_en", axial_feature_en_, false);
     pnh_.param<double>("axial_max_shift", axial_params_.max_shift, 12.0);
+    pnh_.param<double>("axial_max_correction", axial_max_correction_, 20.0);
     pnh_.param<double>("axial_trans_sigma", axial_trans_sigma_, 0.2);
     pnh_.param<double>("axial_max_cycle_err", axial_max_cycle_err_, 0.75);
 
@@ -593,7 +594,8 @@ class LoopClosureNode {
   }
 
   // Walls are matched by T_cand_query, but the position along the tunnel is not observable in it. Replace that part.
-  bool alignAlongTunnel(int cand_id, int query_id, const Eigen::Isometry3d& T_init, Eigen::Isometry3d& T_cand_query) {
+  fast_lio_lc::AxialAlignResult alignAlongTunnel(int cand_id, int query_id, const Eigen::Isometry3d& T_init,
+                                                 Eigen::Isometry3d& T_cand_query) {
     small_gicp::PointCloud::Ptr target;
     small_gicp::PointCloud::Ptr source;
     Eigen::Vector3d axis;
@@ -605,7 +607,7 @@ class LoopClosureNode {
       const auto& b = keyframes_[std::min(last, cand_id + 4)].opt_pose;
       axis = b.translation() - a.translation();
       if (axis.norm() < 4.0) {
-        return false;  // turning on the spot: no tunnel direction
+        return {};  // turning on the spot: no tunnel direction
       }
       const Eigen::Matrix3d R_inv = keyframes_[cand_id].opt_pose.linear().transpose();
       axis = R_inv * axis.normalized();
@@ -614,7 +616,7 @@ class LoopClosureNode {
       source = buildSubmapLocked(query_id, 0.15, false);
     }
     if (!target || !source) {
-      return false;
+      return {};
     }
     // The matching slides freely along the axis: start from the current graph there.
     Eigen::Isometry3d T = T_cand_query;
@@ -622,11 +624,76 @@ class LoopClosureNode {
     const auto r = fast_lio_lc::alignAxialFeatures(*target, *source, T, axis, up, axial_params_);
     ROS_DEBUG("[LoopAxial] %d<->%d %s shift=%.2f score=%.2f second=%.2f features=%d/%d", cand_id, query_id,
               r.ok ? "ok" : "rejected", r.shift, r.score, r.second, r.target_features, r.source_features);
-    if (!r.ok) {
-      return false;
-    }
     T.translation() += axis * r.shift;
     T_cand_query = T;
+    return r;
+  }
+
+  // With metres of drift the nearest old keyframe looks at another stretch of tunnel and the niche is in only one of the
+  // two submaps. Compare with the old keyframes before and after it as well, as if the robot were next to those.
+  // All that pass must agree on where the robot is.
+  bool matchAlongTunnel(int query_id, const Eigen::Isometry3d& query_pose, const small_gicp::PointCloud& source,
+                        const Eigen::Isometry3d& T_init, int& cand_id, fast_lio_lc::AlignResult& res) {
+    const auto first = alignAlongTunnel(cand_id, query_id, T_init, res.T_target_source);
+    if (first.ok) return true;
+    // Nothing to compare in the query, or a repeating structure: other keyframes will not help.
+    if (first.source_features < axial_params_.min_features || first.score >= axial_params_.min_score) return false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int> ids;
+    std::vector<Eigen::Isometry3d> poses;
+    {
+      std::lock_guard<std::mutex> lock(graph_mtx_);
+      for (const int step : {-1, 1}) {
+        double last = keyframes_[cand_id].cum_dist;
+        for (int i = cand_id + step; i >= 0 && i <= query_id - loop_min_id_diff_; i += step) {
+          if (keyframes_[query_id].timestamp - keyframes_[i].timestamp < loop_min_time_diff_) break;
+          if (std::abs(keyframes_[i].cum_dist - keyframes_[cand_id].cum_dist) > axial_params_.max_shift) break;
+          if (std::abs(last - keyframes_[i].cum_dist) < axial_neighbor_step_) continue;
+          last = keyframes_[i].cum_dist;
+          ids.push_back(i);
+          poses.push_back(keyframes_[i].opt_pose);
+        }
+      }
+    }
+    int passed = 0;
+    bool ambiguous = false;
+    double best_score = 0.0;
+    int best_id = -1;
+    fast_lio_lc::AlignResult best;
+    int places = 0;
+    Eigen::Vector3d first_at = Eigen::Vector3d::Zero();
+    for (size_t k = 0; k < ids.size() && !ambiguous && !stopped_.load() && !g_shutdown_requested.load(); ++k) {
+      small_gicp::PointCloud::Ptr target;
+      {
+        std::lock_guard<std::mutex> lock(graph_mtx_);
+        target = buildSubmapLocked(ids[k], submap_voxel_size_, true);
+      }
+      if (!target || target->size() < 30) continue;
+      const auto vmap = fast_lio_lc::buildGaussianVoxelMap(*target, gicp_params_.voxel_resolution);
+      auto r = fast_lio_lc::alignVGICP(*vmap, source, T_init, gicp_params_);
+      if (!r.converged || r.inlier_ratio < loop_min_inlier_ratio_ || r.rmse > loop_max_rmse_) continue;
+      const auto a = alignAlongTunnel(ids[k], query_id, T_init, r.T_target_source);
+      if (a.score < axial_params_.min_score) continue;
+      // Not ok but a good score: does not count as a pass, but must not point to another place either.
+      const Eigen::Vector3d at = (poses[k] * r.T_target_source).translation();
+      if (a.ok && (at - query_pose.translation()).norm() > axial_max_correction_) continue;
+      if (places++ == 0) first_at = at;
+      else if ((at - first_at).norm() > axial_max_cycle_err_) ambiguous = true;
+      if (!a.ok) continue;
+      ++passed;
+      if (a.score > best_score) {
+        best_score = a.score;
+        best_id = ids[k];
+        best = r;
+      }
+    }
+    ROS_DEBUG("[LoopAxialNear] query %d tried %zu passed=%d ambiguous=%d (%.0f ms)", query_id, ids.size(), passed,
+              static_cast<int>(ambiguous),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (passed == 0 || ambiguous) return false;
+    cand_id = best_id;
+    res = best;
     return true;
   }
 
@@ -682,6 +749,9 @@ class LoopClosureNode {
       if (ids.size() > 2) {
         const auto rough = fast_lio_lc::alignVGICP(*vmap, coarse_source, T_init, gicp_params_);
         score = rough.inlier_ratio - rough.rmse;
+        // In a tunnel, clearly free to slide: the full match would be rejected as well. Elsewhere the coarse match may
+        // just have stopped early.
+        if (axial_feature_en_ && rough.trans_cond_ratio > 1.3 * gicp_params_.max_trans_cond_ratio) continue;
       }
       tries.push_back({k, vmap, T_init, score});
     }
@@ -709,7 +779,8 @@ class LoopClosureNode {
         cand_id = ids[k];
       }
     }
-    ROS_DEBUG("[LoopRevisit] query %d tried %zu passed=%d ambiguous=%d (%.0f ms)", query_id, ids.size(), passed,
+    ROS_DEBUG("[LoopRevisit] query %d tried %zu full=%zu passed=%d ambiguous=%d (%.0f ms)", query_id, ids.size(),
+              tries.size(), passed,
               static_cast<int>(ambiguous),
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return passed > 0 && !ambiguous;
@@ -719,8 +790,10 @@ class LoopClosureNode {
     ros::Rate rate(std::max(0.2, loop_detect_rate_hz_));
     int last_seen_kf_count = 0;
     int idle_ticks = 0;
+    bool confirm_wait = false;
+    std::deque<int> confirm_ids;  // keyframes around a first feature hit
     while (ros::ok() && !stopped_.load() && !g_shutdown_requested.load()) {
-      rate.sleep();
+      if (confirm_ids.empty() || confirm_wait) rate.sleep();
       if (stopped_.load() || g_shutdown_requested.load()) break;
 
       // 1. Add finished centered submaps to STD descriptor database
@@ -757,6 +830,7 @@ class LoopClosureNode {
       double query_time = 0.0;
       Eigen::Isometry3d query_pose = Eigen::Isometry3d::Identity();
       small_gicp::PointCloud::Ptr query_submap_raw;
+      bool only_axial = false;
 
       struct Candidate {
         int cand_id;
@@ -771,22 +845,29 @@ class LoopClosureNode {
         if (n != last_seen_kf_count) {
           last_seen_kf_count = n;
           idle_ticks = 0;
-        } else if (n > 0) {
+        } else if (n > 0 && (confirm_ids.empty() || confirm_wait)) {
           ++idle_ticks;
         }
         int cand_query = n - 1 - submap_half_size_;
         if (idle_ticks >= 2 && last_query_checked_id_ < n - 1) {
           cand_query = std::min(n - 1, std::max(cand_query, last_query_checked_id_ + 1));
         }
-        if (cand_query < loop_min_id_diff_ || cand_query <= last_query_checked_id_) {
+        // Those after the hit may still have to come.
+        const bool confirming = !confirm_ids.empty() && confirm_ids.front() <= std::max(cand_query, last_query_checked_id_);
+        confirm_wait = !confirm_ids.empty() && !confirming;
+        if (confirming) {
+          cand_query = confirm_ids.front();
+          confirm_ids.pop_front();
+        } else if (cand_query < loop_min_id_diff_ || cand_query <= last_query_checked_id_) {
           continue;
         }
-        if (last_loop_query_id_ >= 0 && (cand_query - last_loop_query_id_) < loop_cooldown_kfs_) {
+        if (!confirming && last_loop_query_id_ >= 0 && (cand_query - last_loop_query_id_) < loop_cooldown_kfs_) {
           last_query_checked_id_ = cand_query;
           continue;
         }
-        last_query_checked_id_ = cand_query;
+        last_query_checked_id_ = std::max(last_query_checked_id_, cand_query);
         query_id = cand_query;
+        only_axial = confirming;
         query_time = keyframes_[query_id].timestamp;
         query_pose = keyframes_[query_id].opt_pose;
         query_submap_raw = buildSubmapLocked(query_id, submap_voxel_size_, false);
@@ -811,7 +892,7 @@ class LoopClosureNode {
           // Farther away than drift can explain: not back at an old place (e.g. still on the way out).
           const double max_drift = 3.0 + revisit_drift_ratio_ * (keyframes_[query_id].cum_dist -
                                                                  keyframes_[best_radius_id].cum_dist);
-          if (best_dist <= max_drift) {
+          if (!only_axial && best_dist <= max_drift) {
             Eigen::Isometry3d T_zero_t = Eigen::Isometry3d::Identity();
             T_zero_t.linear() = T_rel.linear();
             candidates.push_back({best_radius_id, T_zero_t, "RS0"});
@@ -824,7 +905,8 @@ class LoopClosureNode {
       }
 
       // Path B: 3D STD Descriptor Query (outside graph_mtx_)
-      const auto std_matches = std_db_.query(*query_submap_raw, query_id - loop_min_id_diff_ + 1, 3);
+      auto std_matches = std_db_.query(*query_submap_raw, query_id - loop_min_id_diff_ + 1, 3);
+      if (only_axial) std_matches.clear();
       {
         std::lock_guard<std::mutex> lock(graph_mtx_);
         for (const auto& m : std_matches) {
@@ -901,8 +983,23 @@ class LoopClosureNode {
               *target_vmap, *query_submap_cov, cand.T_cand_query_init, gicp_params_);
           match_ok = res.converged && res.inlier_ratio >= loop_min_inlier_ratio_ && res.rmse <= loop_max_rmse_;
         }
+        // Almost free to slide: the match may have stopped metres away from the right place, near where it started.
+        // Compare with a start on top of the old keyframes, and never trust it alone.
+        const bool marginal = !revisit && match_ok && !res.is_degenerate &&
+                              res.trans_cond_ratio > 0.5 * gicp_params_.max_trans_cond_ratio;
+        if (marginal && cand.source == "RS") {
+          int other_id = cand.cand_id;
+          fast_lio_lc::AlignResult other;
+          if (matchRevisit(query_id, query_pose, *query_submap_cov, other_id, other) &&
+              other.inlier_ratio - other.rmse > res.inlier_ratio - res.rmse) {
+            cand.cand_id = other_id;
+            cand.source = "RS0";
+            res = other;
+          }
+        }
         const bool axial = axial_feature_en_ && match_ok && res.is_degenerate && cand.source == "RS" &&
-                           alignAlongTunnel(cand.cand_id, query_id, cand.T_cand_query_init, res.T_target_source);
+                           matchAlongTunnel(query_id, query_pose, *query_submap_cov, cand.T_cand_query_init,
+                                            cand.cand_id, res);
         const std::string source = axial ? "AXIAL" : cand.source;
         if (!match_ok || (res.is_degenerate && !axial)) {
           ROS_DEBUG("[LoopReject %s] %d<->%d conv=%d inlier=%.2f rmse=%.3f minEig=%.1f cond=%.1f degen=%d",
@@ -945,7 +1042,7 @@ class LoopClosureNode {
         // 2-Hit Pairwise Consistency (PCM) for STD loops or large corrections
         bool pcm_confirmed = true;
         if (pcm_enable_ &&
-            (axial || revisit || cand.source == "STD" || loop_corr.first >= 2.0 || loop_corr.second >= 5.0)) {
+            (axial || revisit || marginal || cand.source == "STD" || loop_corr.first >= 2.0 || loop_corr.second >= 5.0)) {
           pcm_confirmed = false;
           for (const auto& p : pending_loops_) {
             if (p.query_id == query_id || p.axial != axial ||
@@ -975,6 +1072,7 @@ class LoopClosureNode {
             pl.cand_odom = T_cand_odom;
             pl.query_odom = T_query_odom;
             pending_loops_.push_back(pl);
+            if (axial && !only_axial) confirm_ids = {query_id - 1, query_id + 1, query_id - 2, query_id + 2};
             while (pending_loops_.size() > 30) {
               pending_loops_.pop_front();
             }
@@ -1003,6 +1101,7 @@ class LoopClosureNode {
         accepted_lc.trans_cond_ratio = res.trans_cond_ratio;
         accepted_trans_sigma = axial ? axial_trans_sigma_ : loop_trans_sigma_;
         loop_accepted = true;
+        confirm_ids.clear();
 
         ROS_INFO("[LoopAccepted %s] %d <-> %d | inlier=%.2f rmse=%.3f minEig=%.1f cond=%.1f (%.1f ms)",
                  source.c_str(), cand.cand_id, query_id,
@@ -1413,6 +1512,8 @@ class LoopClosureNode {
   double gravity_factor_window_ = 0.0;
   bool axial_feature_en_ = false;
   double axial_trans_sigma_ = 0.2;
+  double axial_max_correction_ = 20.0;  // m, with the keyframes before and after the nearest one
+  double axial_neighbor_step_ = 4.0;  // m
   double axial_max_cycle_err_ = 0.75;
   fast_lio_lc::AxialAlignParams axial_params_;
   std::map<double, Eigen::Vector3d> measured_up_;   // /fast_lio/measured_up by stamp
