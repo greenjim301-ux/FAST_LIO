@@ -153,6 +153,7 @@ class LocalizationNode {
 
     pnh_.param<bool>("auto_relocalize", auto_relocalize_, true);
     pnh_.param<int>("reloc_fail_count", reloc_fail_count_, 15);
+    pnh_.param<double>("trust_after", trust_after_, 10.0);
     pnh_.param<double>("reloc_interval", reloc_interval_, 0.2);
     pnh_.param<double>("reloc_still_interval", reloc_still_interval_, 2.0);
     pnh_.param<double>("reloc_min_inlier_ratio", reloc_min_inlier_ratio_, 0.55);
@@ -492,6 +493,8 @@ class LocalizationNode {
       }
 
       if (needs_relocalize_.load()) {
+        good_since_ = -1.0;
+        tracking_trusted_ = false;
         // The same view gives the same candidates: retry at once only at the start, then once the robot
         // has moved (at most every reloc_interval_) or, standing still, every reloc_still_interval_.
         const Eigen::Isometry3d& T_now = scans_snapshot.back().T_odom_base;
@@ -551,6 +554,10 @@ class LocalizationNode {
           *prior_voxelmap_, *window_cloud, T_init_map_scan, gicp_params_);
 
       const bool force_once = force_accept_once_.exchange(false);
+      if (force_once) {  // a new initial pose has to earn trust again
+        good_since_ = -1.0;
+        tracking_trusted_ = false;
+      }
       if (res.is_degenerate && !force_once) {
         // Along a tunnel or corridor a good match says less about the position on that axis. That is not
         // being lost; degen_dir_gain < 1 relies more on the odometry along it.
@@ -565,11 +572,18 @@ class LocalizationNode {
       const auto jump = fast_lio_lc::poseDiffNorm(T_init_map_scan, res.T_target_source);
       const bool jump_ok = force_once || (jump.first <= max_jump_trans_ && jump.second <= max_jump_rot_deg_);
 
+      // Thinly mapped surroundings push the RMSE a little over its limit while the pose is still right.
+      // Only trusted after tracking well for a while: just after a wrong relocalization the match looks
+      // the same (many inliers, tiny correction) and the RMSE limit is what exposes it.
+      const bool thin_map_ok = tracking_trusted_ && res.rmse <= 1.3 * loc_max_rmse_ &&
+                               res.inlier_ratio >= 0.9 && jump.first <= 0.2 && jump.second <= 2.0;
+
       if (!res.converged ||
           res.inlier_ratio < loc_min_inlier_ratio_ ||
-          res.rmse > loc_max_rmse_ ||
+          (res.rmse > loc_max_rmse_ && !thin_map_ok) ||
           !jump_ok) {
         ++consecutive_failures_;
+        good_since_ = -1.0;
         ROS_WARN_THROTTLE(
             1.0,
             "[fastlio_localization] Align skipped (fail=%d): inlier=%.2f rmse=%.3f degen=%d jump=(%.2fm, %.1fdeg) (%.1f ms)",
@@ -585,6 +599,12 @@ class LocalizationNode {
       }
 
       consecutive_failures_ = 0;
+      if (good_since_ < 0.0) {
+        good_since_ = latest.timestamp;
+      }
+      if (latest.timestamp - good_since_ >= trust_after_) {
+        tracking_trusted_ = true;
+      }
 
       // Exact timestamp alignment: use latest.T_odom_base from t0, NOT current odom
       const Eigen::Isometry3d T_map_odom_meas = res.T_target_source * latest.T_odom_base.inverse();
@@ -653,6 +673,7 @@ class LocalizationNode {
   std::string gravity_topic_ = "/fast_lio/gravity";
   bool auto_relocalize_ = true;
   int reloc_fail_count_ = 15;
+  double trust_after_ = 10.0;          // s of good tracking before a slightly high RMSE is tolerated
   double reloc_interval_ = 0.2;        // s between attempts while moving
   double reloc_still_interval_ = 2.0;  // s between attempts while standing still
   double reloc_min_inlier_ratio_ = 0.55;
@@ -685,6 +706,8 @@ class LocalizationNode {
   std::atomic<bool> needs_relocalize_{true};
   std::atomic<bool> force_accept_once_{false};
   int consecutive_failures_ = 0;
+  double good_since_ = -1.0;       // stamp of the first match of the current run of good ones
+  bool tracking_trusted_ = false;  // tracked well for trust_after_ since the last (re)localization
 
   std::atomic<bool> stopped_{false};
   std::thread align_thread_;
