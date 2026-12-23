@@ -395,6 +395,8 @@ void odom_cbk(const nav_msgs::Odometry::ConstPtr &msg_in)
 // Time constant for pulling the velocity along the degenerate direction towards the odom, s (0 = normal gain).
 double degen_vel_tau = 0.0;
 
+const double odom_max_age = 0.06; // s, a bit more than one period of a 20 Hz odom
+
 // Returns true if an odom velocity close enough in time was fused.
 bool update_odom_velocity(double lidar_end_time)
 {
@@ -408,7 +410,9 @@ bool update_odom_velocity(double lidar_end_time)
     }
     for (const auto &msg : odom_buffer)
     {
-        double dt = fabs(msg->header.stamp.toSec() - lidar_end_time);
+        // Never use a later one, or the result would depend on whether it has already arrived.
+        double dt = lidar_end_time - msg->header.stamp.toSec();
+        if (dt < 0.0) break;
         if (dt < min_dt)
         {
             min_dt = dt;
@@ -629,8 +633,9 @@ bool sync_packages(MeasureGroup &meas)
     }
 
     // The odom can arrive later than the IMU. Wait for it, or this scan is processed without a velocity.
+    // One that is up to odom_max_age older than the scan end is good enough: waiting for the next one costs a period.
     // Give up once the IMU is 0.2 s ahead, and do not wait at all if the odom stopped more than 0.5 s ago.
-    if (odom_fusion_en && last_timestamp_odom < lidar_end_time &&
+    if (odom_fusion_en && last_timestamp_odom < lidar_end_time - odom_max_age &&
         last_timestamp_odom > lidar_end_time - 0.5 && last_timestamp_imu < lidar_end_time + 0.2)
     {
         return false;
