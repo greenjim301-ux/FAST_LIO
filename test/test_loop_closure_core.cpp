@@ -429,6 +429,51 @@ bool test7_axial_features() {
   return niche.ok && std::abs(niche.shift - 5.2) < 0.25 && !plain.ok && !repeated.ok;
 }
 
+// Out along x and back beside it; the way back bulges to the side by a wrong heading. The loops at both ends are full, the
+// ones in between know only the side and are 2 m wrong along the tunnel.
+bool test8_edge_free_along_axis() {
+  std::cout << "\n[Test 8] Loop edges that are free along the tunnel..." << std::endl;
+  const int N = 60;  // keyframes each way, 1 m apart
+  auto truth = [&](int i) {
+    Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
+    T.translation().x() = i <= N ? i : 2 * N - i;
+    return T;
+  };
+  double side[2];
+  double along[2];
+  for (int walls = 0; walls < 2; ++walls) {
+    fast_lio_lc::PoseGraphOptimizer opt;
+    Eigen::Isometry3d pose = truth(0);
+    opt.addNode(0, pose);
+    for (int i = 1; i <= 2 * N; ++i) {
+      Eigen::Isometry3d rel = truth(i - 1).inverse() * truth(i);
+      const int k = i - N - 10;  // 40 keyframes: turn away, turn back, turn straight again
+      const double turn = (k <= 0 || k > 40) ? 0.0 : ((k <= 10 || k > 30) ? 0.003 : -0.003);
+      rel.linear() = Eigen::AngleAxisd(turn, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      pose = pose * rel;
+      opt.addNode(i, pose);
+      opt.addOdomEdge(i - 1, i, rel, 0.15, 0.001);
+    }
+    opt.addLoopEdge(N - 5, N + 5, truth(N - 5).inverse() * truth(N + 5), 0.1, 0.01);
+    opt.addLoopEdge(5, 2 * N - 5, truth(5).inverse() * truth(2 * N - 5), 0.1, 0.01);
+    for (int k = 10; walls && k <= N - 10; k += 5) {
+      Eigen::Isometry3d T = truth(k).inverse() * truth(2 * N - k);
+      T.translation().x() += 2.0;
+      opt.addLoopEdgeFreeAlong(k, 2 * N - k, T, Eigen::Vector3d::UnitX(), 5.0, 0.1, 0.01);
+    }
+    if (!opt.optimize(50, 2, 2.0)) return false;
+    side[walls] = along[walls] = 0.0;
+    for (int k = 0; k <= N; ++k) {
+      const Eigen::Vector3d d = opt.getPose(2 * N - k).translation() - opt.getPose(k).translation();
+      side[walls] = std::max(side[walls], std::abs(d.y()));
+      along[walls] = std::max(along[walls], std::abs(d.x()));
+    }
+  }
+  std::cout << "  largest gap to the side " << side[0] << " -> " << side[1] << " m, along " << along[0] << " -> "
+            << along[1] << " m" << std::endl;
+  return side[0] > 0.25 && side[1] < 0.1 && along[1] < 0.3;
+}
+
 }  // namespace
 
 int main() {
@@ -440,9 +485,10 @@ int main() {
   ok &= test5_large_drift_corridor_closure();
   ok &= test6_gravity_straightens_bent_chain();
   ok &= test7_axial_features();
+  ok &= test8_edge_free_along_axis();
 
   if (ok) {
-    std::cout << "ALL 7 TESTS PASSED!" << std::endl;
+    std::cout << "ALL 8 TESTS PASSED!" << std::endl;
     return 0;
   }
   std::cerr << "SOME TESTS FAILED!" << std::endl;

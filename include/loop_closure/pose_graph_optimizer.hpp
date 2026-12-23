@@ -142,6 +142,21 @@ class PoseGraphOptimizer {
     loop_edges_.push_back(makeEdge(from_id, to_id, T_from_to, trans_sigma, rot_sigma));
   }
 
+  // Loop edge that is almost free along one direction (unit vector in the from frame), e.g. along a tunnel.
+  void addLoopEdgeFreeAlong(
+      int from_id,
+      int to_id,
+      const Eigen::Isometry3d& T_from_to,
+      const Eigen::Vector3d& axis,
+      double axis_sigma,
+      double trans_sigma,
+      double rot_sigma) {
+    PoseGraphEdge e = makeEdge(from_id, to_id, T_from_to, trans_sigma, rot_sigma);
+    e.sqrt_info.block<3, 3>(0, 0) +=
+        (1.0 / std::max(1e-4, axis_sigma) - 1.0 / std::max(1e-4, trans_sigma)) * axis * axis.transpose();
+    loop_edges_.push_back(e);
+  }
+
   // up_body: unit up direction in the node frame. Setting it again replaces the old one.
   void setGravityFactor(int id, const Eigen::Vector3d& up_body, double sigma_rad) {
     gravity_factors_[id] = std::make_pair(up_body.normalized(), 1.0 / std::max(1e-4, sigma_rad));

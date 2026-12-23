@@ -219,6 +219,7 @@ class LoopClosureNode {
     // Where the walls match but the position along a tunnel is open, get it from niches and other features.
     pnh_.param<bool>("axial_feature_en", axial_feature_en_, false);
     pnh_.param<double>("axial_max_shift", axial_params_.max_shift, 12.0);
+    pnh_.param<int>("wall_edge_step", wall_edge_step_, 5);
     pnh_.param<double>("axial_max_correction", axial_max_correction_, 20.0);
     pnh_.param<double>("axial_trans_sigma", axial_trans_sigma_, 0.2);
     pnh_.param<double>("axial_max_cycle_err", axial_max_cycle_err_, 0.75);
@@ -697,6 +698,65 @@ class LoopClosureNode {
     return true;
   }
 
+  // Between two loops the walls still match, only not along the tunnel. Use what they do say: side, height and heading.
+  // Done afterwards, when the loops at both ends have fixed the position along the tunnel, because a bend would turn an
+  // error along it into one to the side.
+  void addWallEdges(int from_query, int to_query) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int tried = 0;
+    int added = 0;
+    double max_side = 0.0;
+    for (int q = from_query + wall_edge_step_; q <= to_query - wall_edge_step_ / 2; q += wall_edge_step_) {
+      if (stopped_.load() || g_shutdown_requested.load()) return;
+      small_gicp::PointCloud::Ptr target;
+      small_gicp::PointCloud::Ptr source;
+      Eigen::Isometry3d T_init;
+      Eigen::Vector3d axis;
+      int cand = -1;
+      {
+        std::lock_guard<std::mutex> lock(graph_mtx_);
+        double best = 5.0;
+        for (int i = 0; i <= q - loop_min_id_diff_; ++i) {
+          if (keyframes_[q].timestamp - keyframes_[i].timestamp < loop_min_time_diff_) break;
+          const double d = (keyframes_[i].opt_pose.translation() - keyframes_[q].opt_pose.translation()).norm();
+          if (d < best) {
+            best = d;
+            cand = i;
+          }
+        }
+        if (cand < 0) continue;
+        const int last = static_cast<int>(keyframes_.size()) - 1;
+        axis = keyframes_[std::min(last, cand + 4)].opt_pose.translation() -
+               keyframes_[std::max(0, cand - 4)].opt_pose.translation();
+        if (axis.norm() < 4.0) continue;  // turning on the spot
+        axis = keyframes_[cand].opt_pose.linear().transpose() * axis.normalized();
+        T_init = keyframes_[cand].opt_pose.inverse() * keyframes_[q].opt_pose;
+        target = buildSubmapLocked(cand, submap_voxel_size_, true);
+        source = buildSubmapLocked(q, submap_voxel_size_, true);
+      }
+      if (!target || !source || target->size() < 30 || source->size() < 30) continue;
+      ++tried;
+      const auto vmap = fast_lio_lc::buildGaussianVoxelMap(*target, gicp_params_.voxel_resolution);
+      const auto r = fast_lio_lc::alignVGICP(*vmap, *source, T_init, gicp_params_);
+      if (!r.converged || r.inlier_ratio < loop_min_inlier_ratio_ || r.rmse > loop_max_rmse_) continue;
+      Eigen::Isometry3d T = r.T_target_source;
+      T.translation() += axis * axis.dot(T_init.translation() - T.translation());
+      const auto corr = fast_lio_lc::poseDiffNorm(T_init, T);
+      if (corr.first > 1.5 || corr.second > 5.0) continue;
+      max_side = std::max(max_side, corr.first);
+      ++added;
+      std::lock_guard<std::mutex> lock(graph_mtx_);
+      optimizer_.addLoopEdgeFreeAlong(cand, q, T, axis, 5.0, loop_trans_sigma_, loop_rot_sigma_);
+    }
+    if (added > 0) {
+      std::lock_guard<std::mutex> lock(graph_mtx_);
+      optimizeGraphLocked();
+    }
+    ROS_INFO("[LoopWall] keyframes %d-%d: %d of %d wall matches added, largest correction %.2f m (%.0f ms)", from_query,
+             to_query, added, tried, max_side,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+
   // "Back at an old place": start the match on top of an old keyframe instead of at the drifted pose. Drift also makes
   // the nearest keyframe the wrong one, so the ones before and after it along the old path are tried as well.
   // Rejected if two different places pass.
@@ -791,9 +851,11 @@ class LoopClosureNode {
     int last_seen_kf_count = 0;
     int idle_ticks = 0;
     bool confirm_wait = false;
+    bool behind = false;
     std::deque<int> confirm_ids;  // keyframes around a first feature hit
     while (ros::ok() && !stopped_.load() && !g_shutdown_requested.load()) {
-      if (confirm_ids.empty() || confirm_wait) rate.sleep();
+      if ((confirm_ids.empty() || confirm_wait) && !behind) rate.sleep();
+      behind = false;
       if (stopped_.load() || g_shutdown_requested.load()) break;
 
       // 1. Add finished centered submaps to STD descriptor database
@@ -851,6 +913,12 @@ class LoopClosureNode {
         int cand_query = n - 1 - submap_half_size_;
         if (idle_ticks >= 2 && last_query_checked_id_ < n - 1) {
           cand_query = std::min(n - 1, std::max(cand_query, last_query_checked_id_ + 1));
+        }
+        // A niche shows in few keyframes: after a slow step catch up instead of jumping to the newest one.
+        if (axial_feature_en_ && last_query_checked_id_ >= loop_min_id_diff_ && cand_query > last_query_checked_id_ + 3 &&
+            cand_query <= last_query_checked_id_ + 40) {
+          cand_query = last_query_checked_id_ + 3;
+          behind = true;
         }
         // Those after the hit may still have to come.
         const bool confirming = !confirm_ids.empty() && confirm_ids.front() <= std::max(cand_query, last_query_checked_id_);
@@ -1110,6 +1178,7 @@ class LoopClosureNode {
       }
 
       if (loop_accepted) {
+        const int previous_loop_query = last_loop_query_id_;
         {
           std::lock_guard<std::mutex> lock(graph_mtx_);
           optimizer_.addLoopEdge(
@@ -1120,6 +1189,10 @@ class LoopClosureNode {
             loops_.push_back(accepted_lc);
             last_loop_query_id_ = query_id;
           }
+        }
+        if (axial_feature_en_ && wall_edge_step_ > 0) {
+          // Before the first loop: from the far end, where the robot turned round and there is no drift yet.
+          addWallEdges(std::max(0, previous_loop_query), query_id);
         }
         publishOptimizedPathAndMarkers();
       }
@@ -1513,6 +1586,7 @@ class LoopClosureNode {
   bool axial_feature_en_ = false;
   double axial_trans_sigma_ = 0.2;
   double axial_max_correction_ = 20.0;  // m, with the keyframes before and after the nearest one
+  int wall_edge_step_ = 5;  // keyframes, 0: off
   double axial_neighbor_step_ = 4.0;  // m
   double axial_max_cycle_err_ = 0.75;
   fast_lio_lc::AxialAlignParams axial_params_;
