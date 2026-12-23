@@ -74,7 +74,7 @@ pcm_max_rot_err_deg: 8.0
 
 # Loops inside the tunnel: walls from scan matching, position along the tunnel from niches, cabinets, etc.
 axial_feature_en: true
-axial_max_shift: 8.0             # m
+axial_max_shift: 12.0            # m
 axial_trans_sigma: 0.2           # m
 axial_max_cycle_err: 0.75        # m, between the two hits that confirm a loop
 

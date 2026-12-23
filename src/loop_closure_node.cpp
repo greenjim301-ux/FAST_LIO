@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -217,7 +218,7 @@ class LoopClosureNode {
 
     // Where the walls match but the position along a tunnel is open, get it from niches and other features.
     pnh_.param<bool>("axial_feature_en", axial_feature_en_, false);
-    pnh_.param<double>("axial_max_shift", axial_params_.max_shift, 8.0);
+    pnh_.param<double>("axial_max_shift", axial_params_.max_shift, 12.0);
     pnh_.param<double>("axial_trans_sigma", axial_trans_sigma_, 0.2);
     pnh_.param<double>("axial_max_cycle_err", axial_max_cycle_err_, 0.75);
 
@@ -653,10 +654,20 @@ class LoopClosureNode {
       }
       for (const int i : ids) poses.push_back(keyframes_[i].opt_pose);
     }
-    int passed = 0;
-    bool ambiguous = false;
-    double best_score = -1e9;
-    Eigen::Isometry3d passed_pose = Eigen::Isometry3d::Identity();
+    // Coarse: every keyframe with a sixth of the points. Fine: the best two with all points.
+    struct Try {
+      size_t k;
+      std::shared_ptr<small_gicp::GaussianVoxelMap> vmap;
+      Eigen::Isometry3d T_init;
+      double score;
+    };
+    small_gicp::PointCloud coarse_source;
+    coarse_source.resize((source.size() + 5) / 6);
+    for (size_t i = 0; i < coarse_source.size(); ++i) {
+      coarse_source.point(i) = source.point(6 * i);
+      coarse_source.cov(i) = source.cov(6 * i);
+    }
+    std::vector<Try> tries;
     for (size_t k = 0; k < ids.size() && !stopped_.load() && !g_shutdown_requested.load(); ++k) {
       small_gicp::PointCloud::Ptr target;
       {
@@ -667,7 +678,23 @@ class LoopClosureNode {
       Eigen::Isometry3d T_init = Eigen::Isometry3d::Identity();
       T_init.linear() = (poses[k].inverse() * query_pose).linear();
       const auto vmap = fast_lio_lc::buildGaussianVoxelMap(*target, gicp_params_.voxel_resolution);
-      const auto res = fast_lio_lc::alignVGICP(*vmap, source, T_init, gicp_params_);
+      double score = 0.0;
+      if (ids.size() > 2) {
+        const auto rough = fast_lio_lc::alignVGICP(*vmap, coarse_source, T_init, gicp_params_);
+        score = rough.inlier_ratio - rough.rmse;
+      }
+      tries.push_back({k, vmap, T_init, score});
+    }
+    std::stable_sort(tries.begin(), tries.end(), [](const Try& a, const Try& b) { return a.score > b.score; });
+    if (tries.size() > 2) tries.resize(2);
+
+    int passed = 0;
+    bool ambiguous = false;
+    double best_score = -1e9;
+    Eigen::Isometry3d passed_pose = Eigen::Isometry3d::Identity();
+    for (const auto& t : tries) {
+      const size_t k = t.k;
+      const auto res = fast_lio_lc::alignVGICP(*t.vmap, source, t.T_init, gicp_params_);
       const bool ok = res.converged && res.inlier_ratio >= loop_min_inlier_ratio_ && res.rmse <= loop_max_rmse_ &&
                       !res.is_degenerate;
       if (ok) {
@@ -781,7 +808,10 @@ class LoopClosureNode {
           const Eigen::Isometry3d T_rel =
               keyframes_[best_radius_id].opt_pose.inverse() * query_pose;
           candidates.push_back({best_radius_id, T_rel, "RS"});
-          {
+          // Farther away than drift can explain: not back at an old place (e.g. still on the way out).
+          const double max_drift = 3.0 + revisit_drift_ratio_ * (keyframes_[query_id].cum_dist -
+                                                                 keyframes_[best_radius_id].cum_dist);
+          if (best_dist <= max_drift) {
             Eigen::Isometry3d T_zero_t = Eigen::Isometry3d::Identity();
             T_zero_t.linear() = T_rel.linear();
             candidates.push_back({best_radius_id, T_zero_t, "RS0"});
@@ -910,7 +940,7 @@ class LoopClosureNode {
           continue;
         }
 
-        any_match = any_match || !axial;
+        any_match = true;
 
         // 2-Hit Pairwise Consistency (PCM) for STD loops or large corrections
         bool pcm_confirmed = true;

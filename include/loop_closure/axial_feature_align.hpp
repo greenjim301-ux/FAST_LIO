@@ -19,8 +19,8 @@ namespace fast_lio_lc {
 // so scan matching cannot tell. Only what does not continue along the axis (niches, cabinets) is compared here.
 struct AxialAlignParams {
   double voxel = 0.25;             // m
-  double half_length = 12.0;       // m along the axis on both sides of the keyframe
-  double max_shift = 8.0;          // m
+  double half_length = 16.0;       // m along the axis on both sides of the keyframe
+  double max_shift = 12.0;         // m
   double wall_fill = 0.3;          // a cross-section cell filled over more than this share of the length is wall
   int min_features = 40;           // voxels, in the overlapping part of each submap
   double min_score = 0.75;         // share of feature voxels with a counterpart
