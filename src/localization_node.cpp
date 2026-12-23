@@ -128,6 +128,7 @@ class LocalizationNode {
     pnh_.param<double>("max_jump_trans", max_jump_trans_, 1.2);
     pnh_.param<double>("max_jump_rot_deg", max_jump_rot_deg_, 15.0);
     pnh_.param<double>("smooth_alpha", smooth_alpha_, 0.4);
+    pnh_.param<double>("degen_dir_gain", degen_dir_gain_, 1.0);
 
     pnh_.param<bool>("use_init_pose", use_init_pose_, false);
     // Manual initial poses (/initialpose, init_*) usually carry roll=pitch=0, but the
@@ -152,6 +153,8 @@ class LocalizationNode {
 
     pnh_.param<bool>("auto_relocalize", auto_relocalize_, true);
     pnh_.param<int>("reloc_fail_count", reloc_fail_count_, 15);
+    pnh_.param<double>("reloc_interval", reloc_interval_, 0.2);
+    pnh_.param<double>("reloc_still_interval", reloc_still_interval_, 2.0);
     pnh_.param<double>("reloc_min_inlier_ratio", reloc_min_inlier_ratio_, 0.55);
     pnh_.param<double>("reloc_max_rmse", reloc_max_rmse_, 0.35);
 
@@ -474,6 +477,8 @@ class LocalizationNode {
   void alignWorker() {
     ros::Rate rate(std::max(0.5, align_rate_hz_));
     double last_processed_stamp = -1.0;
+    double last_reloc_time = -1.0;
+    Eigen::Isometry3d last_reloc_pose = Eigen::Isometry3d::Identity();
 
     while (ros::ok() && !stopped_.load() && !g_loc_shutdown.load()) {
       rate.sleep();
@@ -487,9 +492,25 @@ class LocalizationNode {
       }
 
       if (needs_relocalize_.load()) {
+        // The same view gives the same candidates: retry at once only at the start, then once the robot
+        // has moved (at most every reloc_interval_) or, standing still, every reloc_still_interval_.
+        const Eigen::Isometry3d& T_now = scans_snapshot.back().T_odom_base;
+        const double now = ros::WallTime::now().toSec();
+        if (last_reloc_time >= 0.0) {
+          const auto moved = fast_lio_lc::poseDiffNorm(last_reloc_pose, T_now);
+          const bool same_view = moved.first < 0.5 && moved.second < 10.0;
+          if (now - last_reloc_time < (same_view ? reloc_still_interval_ : reloc_interval_)) {
+            continue;
+          }
+        }
+        if (static_cast<int>(scans_snapshot.size()) >= reloc_window_frames_) {
+          last_reloc_time = now;
+          last_reloc_pose = T_now;
+        }
         tryAutoRelocalize(scans_snapshot);
         continue;
       }
+      last_reloc_time = -1.0;
 
       if (!initialized_.load()) {
         continue;
@@ -526,17 +547,27 @@ class LocalizationNode {
       }
 
       const Eigen::Isometry3d T_init_map_scan = T_map_odom_snap * latest.T_odom_base;
-      const auto res = fast_lio_lc::alignVGICP(
+      auto res = fast_lio_lc::alignVGICP(
           *prior_voxelmap_, *window_cloud, T_init_map_scan, gicp_params_);
 
-      const auto jump = fast_lio_lc::poseDiffNorm(T_init_map_scan, res.T_target_source);
       const bool force_once = force_accept_once_.exchange(false);
+      if (res.is_degenerate && !force_once) {
+        // Along a tunnel or corridor a good match says less about the position on that axis. That is not
+        // being lost; degen_dir_gain < 1 relies more on the odometry along it.
+        const Eigen::Matrix3d dirs = res.T_target_source.linear() * res.trans_dirs;
+        const Eigen::Vector3d d = res.T_target_source.translation() - T_init_map_scan.translation();
+        Eigen::Vector3d kept = Eigen::Vector3d::Zero();
+        for (int i = 0; i < 3; ++i) {
+          kept += (res.weak_dir[i] ? degen_dir_gain_ : 1.0) * dirs.col(i).dot(d) * dirs.col(i);
+        }
+        res.T_target_source.translation() = T_init_map_scan.translation() + kept;
+      }
+      const auto jump = fast_lio_lc::poseDiffNorm(T_init_map_scan, res.T_target_source);
       const bool jump_ok = force_once || (jump.first <= max_jump_trans_ && jump.second <= max_jump_rot_deg_);
 
       if (!res.converged ||
           res.inlier_ratio < loc_min_inlier_ratio_ ||
           res.rmse > loc_max_rmse_ ||
-          res.is_degenerate ||
           !jump_ok) {
         ++consecutive_failures_;
         ROS_WARN_THROTTLE(
@@ -568,8 +599,8 @@ class LocalizationNode {
 
       ROS_DEBUG_THROTTLE(
           1.0,
-          "[fastlio_localization] Align OK: inlier=%.2f rmse=%.3f minEig=%.1f time=%.1f ms",
-          res.inlier_ratio, res.rmse, res.min_trans_eig, res.elapsed_ms);
+          "[fastlio_localization] Align OK: inlier=%.2f rmse=%.3f minEig=%.1f cond=%.1f time=%.1f ms",
+          res.inlier_ratio, res.rmse, res.min_trans_eig, res.trans_cond_ratio, res.elapsed_ms);
 
       if (pub_aligned_scan_.getNumSubscribers() > 0) {
         const Eigen::Isometry3d T_map_scan = T_map_odom_updated * latest.T_odom_base;
@@ -615,12 +646,15 @@ class LocalizationNode {
   double max_jump_trans_ = 1.2;
   double max_jump_rot_deg_ = 15.0;
   double smooth_alpha_ = 0.4;
+  double degen_dir_gain_ = 1.0;  // share of the correction kept along weakly constrained directions (0..1)
 
   bool use_init_pose_ = false;
   bool init_gravity_level_ = true;
   std::string gravity_topic_ = "/fast_lio/gravity";
   bool auto_relocalize_ = true;
   int reloc_fail_count_ = 15;
+  double reloc_interval_ = 0.2;        // s between attempts while moving
+  double reloc_still_interval_ = 2.0;  // s between attempts while standing still
   double reloc_min_inlier_ratio_ = 0.55;
   double reloc_max_rmse_ = 0.35;
 

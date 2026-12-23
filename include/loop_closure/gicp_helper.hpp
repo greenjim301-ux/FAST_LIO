@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -52,6 +53,9 @@ struct AlignResult {
   double min_trans_eig = 0.0;
   double trans_cond_ratio = 1e9;
   bool is_degenerate = true;
+  // Translation directions in the source frame (columns), and which of them are too weakly constrained.
+  Eigen::Matrix3d trans_dirs = Eigen::Matrix3d::Identity();
+  std::array<bool, 3> weak_dir{{true, true, true}};
   Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
   double elapsed_ms = 0.0;
 };
@@ -227,6 +231,10 @@ inline AlignResult alignVGICP(
     out.trans_cond_ratio = (out.min_trans_eig > 1e-6) ? (max_eig / out.min_trans_eig) : 1e9;
     out.is_degenerate = (out.min_trans_eig < params.min_trans_eig_thresh) ||
                         (out.trans_cond_ratio > params.max_trans_cond_ratio);
+    out.trans_dirs = es.eigenvectors();
+    for (int i = 0; i < 3; ++i) {
+      out.weak_dir[i] = evals(i) < params.min_trans_eig_thresh || max_eig > params.max_trans_cond_ratio * evals(i);
+    }
   } else {
     out.is_degenerate = true;
   }

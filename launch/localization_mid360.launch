@@ -17,8 +17,8 @@
   <param name="max_iteration" type="int" value="3" />
   <param name="filter_size_surf" type="double" value="0.5" />
   <param name="filter_size_map" type="double" value="0.5" />
-  <!-- Local sliding window ikd-Tree for continuous odometry -->
-  <param name="cube_side_length" type="double" value="200" />
+  <!-- Must exceed 3 x det_range (300 m), or the front end moves and deletes its local map on every scan -->
+  <param name="cube_side_length" type="double" value="1000" />
   <param name="runtime_pos_log_enable" type="bool" value="0" />
   <param name="odom_fusion_en" type="bool" value="$(arg odom_fusion_en)" />
   <param name="pcd_save/pcd_save_en" type="bool" value="false" />
