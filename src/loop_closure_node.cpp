@@ -163,6 +163,8 @@ class LoopClosureNode {
     pnh_.param<double>("min_range", gicp_params_.min_range, 0.5);
     pnh_.param<double>("max_range", gicp_params_.max_range, 60.0);
     pnh_.param<bool>("save_raw_scans", save_raw_scans_, true);
+    pnh_.param<double>("loop_revisit_max_range", revisit_max_range_, 10.0);
+    pnh_.param<double>("loop_revisit_drift_ratio", revisit_drift_ratio_, 0.015);
     pnh_.param<bool>("save_on_exit", save_on_exit_, true);
     pnh_.param<double>("export_voxel_size", export_voxel_size_, 0.15);
 
@@ -627,6 +629,65 @@ class LoopClosureNode {
     return true;
   }
 
+  // "Back at an old place": start the match on top of an old keyframe instead of at the drifted pose. Drift also makes
+  // the nearest keyframe the wrong one, so the ones before and after it along the old path are tried as well.
+  // Rejected if two different places pass.
+  bool matchRevisit(int query_id, const Eigen::Isometry3d& query_pose, const small_gicp::PointCloud& source,
+                    int& cand_id, fast_lio_lc::AlignResult& best) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int> ids{cand_id};
+    std::vector<Eigen::Isometry3d> poses;
+    {
+      std::lock_guard<std::mutex> lock(graph_mtx_);
+      const double range = std::min(revisit_max_range_, revisit_drift_ratio_ * (keyframes_[query_id].cum_dist -
+                                                                               keyframes_[cand_id].cum_dist));
+      for (const int step : {-1, 1}) {
+        double last = keyframes_[cand_id].cum_dist;
+        for (int i = cand_id + step; i >= 0 && i <= query_id - loop_min_id_diff_; i += step) {
+          if (keyframes_[query_id].timestamp - keyframes_[i].timestamp < loop_min_time_diff_) break;
+          if (std::abs(last - keyframes_[i].cum_dist) < 2.5) continue;
+          last = keyframes_[i].cum_dist;
+          ids.push_back(i);
+          if (std::abs(last - keyframes_[cand_id].cum_dist) >= range) break;
+        }
+      }
+      for (const int i : ids) poses.push_back(keyframes_[i].opt_pose);
+    }
+    int passed = 0;
+    bool ambiguous = false;
+    double best_score = -1e9;
+    Eigen::Isometry3d passed_pose = Eigen::Isometry3d::Identity();
+    for (size_t k = 0; k < ids.size() && !stopped_.load() && !g_shutdown_requested.load(); ++k) {
+      small_gicp::PointCloud::Ptr target;
+      {
+        std::lock_guard<std::mutex> lock(graph_mtx_);
+        target = buildSubmapLocked(ids[k], submap_voxel_size_, true);
+      }
+      if (!target || target->size() < 30) continue;
+      Eigen::Isometry3d T_init = Eigen::Isometry3d::Identity();
+      T_init.linear() = (poses[k].inverse() * query_pose).linear();
+      const auto vmap = fast_lio_lc::buildGaussianVoxelMap(*target, gicp_params_.voxel_resolution);
+      const auto res = fast_lio_lc::alignVGICP(*vmap, source, T_init, gicp_params_);
+      const bool ok = res.converged && res.inlier_ratio >= loop_min_inlier_ratio_ && res.rmse <= loop_max_rmse_ &&
+                      !res.is_degenerate;
+      if (ok) {
+        const Eigen::Isometry3d pose = poses[k] * res.T_target_source;
+        if (passed++ == 0) passed_pose = pose;
+        else if ((pose.translation() - passed_pose.translation()).norm() > 0.5) ambiguous = true;
+      }
+      const double score = (ok ? 10.0 : 0.0) + res.inlier_ratio - res.rmse;
+      if (score > best_score) {
+        best_score = score;
+        best = res;
+        cand_id = ids[k];
+      }
+    }
+    ROS_DEBUG("[LoopRevisit] query %d tried %zu passed=%d ambiguous=%d (%.0f ms)", query_id, ids.size(), passed,
+              static_cast<int>(ambiguous),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return passed > 0 && !ambiguous;
+  }
+
   void loopWorker() {
     ros::Rate rate(std::max(0.2, loop_detect_rate_hz_));
     int last_seen_kf_count = 0;
@@ -720,7 +781,7 @@ class LoopClosureNode {
           const Eigen::Isometry3d T_rel =
               keyframes_[best_radius_id].opt_pose.inverse() * query_pose;
           candidates.push_back({best_radius_id, T_rel, "RS"});
-          if (best_dist >= 2.0) {
+          {
             Eigen::Isometry3d T_zero_t = Eigen::Isometry3d::Identity();
             T_zero_t.linear() = T_rel.linear();
             candidates.push_back({best_radius_id, T_zero_t, "RS0"});
@@ -787,23 +848,29 @@ class LoopClosureNode {
       double accepted_trans_sigma = loop_trans_sigma_;
       fast_lio_lc::LoopConstraint accepted_lc;
 
-      for (const auto& cand : candidates) {
-        small_gicp::PointCloud::Ptr target_submap_cov;
-        {
-          std::lock_guard<std::mutex> lock(graph_mtx_);
-          target_submap_cov = buildSubmapLocked(cand.cand_id, submap_voxel_size_, true);
+      bool any_match = false;
+      for (auto& cand : candidates) {
+        fast_lio_lc::AlignResult res;
+        bool match_ok = false;
+        const bool revisit = cand.source == "RS0";
+        if (revisit) {
+          if (any_match) continue;
+          match_ok = matchRevisit(query_id, query_pose, *query_submap_cov, cand.cand_id, res);
+        } else {
+          small_gicp::PointCloud::Ptr target_submap_cov;
+          {
+            std::lock_guard<std::mutex> lock(graph_mtx_);
+            target_submap_cov = buildSubmapLocked(cand.cand_id, submap_voxel_size_, true);
+          }
+          if (!target_submap_cov || target_submap_cov->size() < 30) {
+            continue;
+          }
+          auto target_vmap = fast_lio_lc::buildGaussianVoxelMap(
+              *target_submap_cov, gicp_params_.voxel_resolution);
+          res = fast_lio_lc::alignVGICP(
+              *target_vmap, *query_submap_cov, cand.T_cand_query_init, gicp_params_);
+          match_ok = res.converged && res.inlier_ratio >= loop_min_inlier_ratio_ && res.rmse <= loop_max_rmse_;
         }
-        if (!target_submap_cov || target_submap_cov->size() < 30) {
-          continue;
-        }
-
-        auto target_vmap = fast_lio_lc::buildGaussianVoxelMap(
-            *target_submap_cov, gicp_params_.voxel_resolution);
-        auto res = fast_lio_lc::alignVGICP(
-            *target_vmap, *query_submap_cov, cand.T_cand_query_init, gicp_params_);
-
-        const bool match_ok = res.converged && res.inlier_ratio >= loop_min_inlier_ratio_ &&
-                              res.rmse <= loop_max_rmse_;
         const bool axial = axial_feature_en_ && match_ok && res.is_degenerate && cand.source == "RS" &&
                            alignAlongTunnel(cand.cand_id, query_id, cand.T_cand_query_init, res.T_target_source);
         const std::string source = axial ? "AXIAL" : cand.source;
@@ -843,10 +910,12 @@ class LoopClosureNode {
           continue;
         }
 
+        any_match = any_match || !axial;
+
         // 2-Hit Pairwise Consistency (PCM) for STD loops or large corrections
         bool pcm_confirmed = true;
         if (pcm_enable_ &&
-            (axial || cand.source == "STD" || loop_corr.first >= 2.0 || loop_corr.second >= 5.0)) {
+            (axial || revisit || cand.source == "STD" || loop_corr.first >= 2.0 || loop_corr.second >= 5.0)) {
           pcm_confirmed = false;
           for (const auto& p : pending_loops_) {
             if (p.query_id == query_id || p.axial != axial ||
@@ -1243,6 +1312,8 @@ class LoopClosureNode {
   double keyframe_voxel_size_ = 0.25;
   bool save_raw_scans_ = true;
   bool save_on_exit_ = true;
+  double revisit_max_range_ = 10.0;     // m along the old path
+  double revisit_drift_ratio_ = 0.015;  // expected drift per metre travelled
   double export_voxel_size_ = 0.15;
 
   int submap_half_size_ = 4;
