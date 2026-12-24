@@ -757,6 +757,16 @@ class LoopClosureNode {
              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
 
+  static small_gicp::PointCloud everySixthPoint(const small_gicp::PointCloud& cloud) {
+    small_gicp::PointCloud out;
+    out.resize((cloud.size() + 5) / 6);
+    for (size_t i = 0; i < out.size(); ++i) {
+      out.point(i) = cloud.point(6 * i);
+      out.cov(i) = cloud.cov(6 * i);
+    }
+    return out;
+  }
+
   // "Back at an old place": start the match on top of an old keyframe instead of at the drifted pose. Drift also makes
   // the nearest keyframe the wrong one, so the ones before and after it along the old path are tried as well.
   // Rejected if two different places pass.
@@ -788,12 +798,7 @@ class LoopClosureNode {
       Eigen::Isometry3d T_init;
       double score;
     };
-    small_gicp::PointCloud coarse_source;
-    coarse_source.resize((source.size() + 5) / 6);
-    for (size_t i = 0; i < coarse_source.size(); ++i) {
-      coarse_source.point(i) = source.point(6 * i);
-      coarse_source.cov(i) = source.cov(6 * i);
-    }
+    const small_gicp::PointCloud coarse_source = everySixthPoint(source);
     std::vector<Try> tries;
     for (size_t k = 0; k < ids.size() && !stopped_.load() && !g_shutdown_requested.load(); ++k) {
       small_gicp::PointCloud::Ptr target;
@@ -844,6 +849,11 @@ class LoopClosureNode {
               static_cast<int>(ambiguous),
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return passed > 0 && !ambiguous;
+  }
+
+  // How far away a place found by its descriptors may be, given the distance traveled since.
+  double stdSearchRadius(double traveled) const {
+    return std::max(std_min_search_radius_, std_max_drift_ratio_ * std::max(0.0, traveled));
   }
 
   void loopWorker() {
@@ -956,10 +966,13 @@ class LoopClosureNode {
         if (best_radius_id >= 0) {
           const Eigen::Isometry3d T_rel =
               keyframes_[best_radius_id].opt_pose.inverse() * query_pose;
-          candidates.push_back({best_radius_id, T_rel, "RS"});
           // Farther away than drift can explain: not back at an old place (e.g. still on the way out).
           const double max_drift = 3.0 + revisit_drift_ratio_ * (keyframes_[query_id].cum_dist -
                                                                  keyframes_[best_radius_id].cum_dist);
+          // Along a tunnel such a match never passes. In the open the same walls can be seen from farther away.
+          if (!axial_feature_en_ || best_dist <= max_drift) {
+            candidates.push_back({best_radius_id, T_rel, "RS"});
+          }
           if (!only_axial && best_dist <= max_drift) {
             Eigen::Isometry3d T_zero_t = Eigen::Isometry3d::Identity();
             T_zero_t.linear() = T_rel.linear();
@@ -973,8 +986,26 @@ class LoopClosureNode {
       }
 
       // Path B: 3D STD Descriptor Query (outside graph_mtx_)
-      auto std_matches = std_db_.query(*query_submap_raw, query_id - loop_min_id_diff_ + 1, 3);
-      if (only_axial) std_matches.clear();
+      std::vector<fast_lio_lc::StdMatch> std_matches;
+      if (!only_axial) {
+        // Rule out what is farther away than allowed first: comparing descriptors is the expensive part.
+        std::vector<char> allowed(static_cast<size_t>(std::max(0, query_id - loop_min_id_diff_ + 1)), 0);
+        bool any_allowed = false;
+        {
+          std::lock_guard<std::mutex> lock(graph_mtx_);
+          for (int i = 0; i < static_cast<int>(allowed.size()); ++i) {
+            if (query_time - keyframes_[i].timestamp < loop_min_time_diff_) break;
+            allowed[i] = (keyframes_[i].opt_pose.translation() - query_pose.translation()).norm() <=
+                         stdSearchRadius(keyframes_[query_id].cum_dist - keyframes_[i].cum_dist);
+            any_allowed = any_allowed || allowed[i];
+          }
+        }
+        if (any_allowed) {
+          // Along a tunnel everything looks alike and hardly any of these passes: the best one is enough.
+          std_matches = std_db_.query(*query_submap_raw, query_id - loop_min_id_diff_ + 1, axial_feature_en_ ? 1 : 3,
+                                      &allowed);
+        }
+      }
       {
         std::lock_guard<std::mutex> lock(graph_mtx_);
         for (const auto& m : std_matches) {
@@ -986,8 +1017,7 @@ class LoopClosureNode {
           }
           const double traveled = std::max(
               0.0, keyframes_[query_id].cum_dist - keyframes_[m.keyframe_id].cum_dist);
-          const double max_allowed_dist =
-              std::max(std_min_search_radius_, std_max_drift_ratio_ * traveled);
+          const double max_allowed_dist = stdSearchRadius(traveled);
           const double cur_dist =
               (keyframes_[m.keyframe_id].opt_pose.translation() - query_pose.translation()).norm();
           if (cur_dist > max_allowed_dist) {
@@ -1047,6 +1077,12 @@ class LoopClosureNode {
           }
           auto target_vmap = fast_lio_lc::buildGaussianVoxelMap(
               *target_submap_cov, gicp_params_.voxel_resolution);
+          // In a tunnel most places found by descriptors are free to slide and rejected for it: see that with few points.
+          if (axial_feature_en_ && cand.source == "STD") {
+            const auto rough = fast_lio_lc::alignVGICP(
+                *target_vmap, everySixthPoint(*query_submap_cov), cand.T_cand_query_init, gicp_params_);
+            if (rough.trans_cond_ratio > 1.3 * gicp_params_.max_trans_cond_ratio) continue;
+          }
           res = fast_lio_lc::alignVGICP(
               *target_vmap, *query_submap_cov, cand.T_cand_query_init, gicp_params_);
           match_ok = res.converged && res.inlier_ratio >= loop_min_inlier_ratio_ && res.rmse <= loop_max_rmse_;

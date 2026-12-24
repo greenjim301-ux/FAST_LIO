@@ -349,10 +349,13 @@ class StdDatabase {
     }
   }
 
+  // allowed_kf, if given, has one entry per keyframe id. Submaps around other keyframes still take their place among
+  // the candidates, so that nothing worse moves up, but the expensive comparison is skipped for them.
   std::vector<StdMatch> query(
       const small_gicp::PointCloud& query_cloud,
       int exclude_min_kf_id = std::numeric_limits<int>::max(),
-      int top_k = 3) const {
+      int top_k = 3,
+      const std::vector<char>* allowed_kf = nullptr) const {
     std::vector<StdMatch> results;
     if (submaps_.empty()) {
       return results;
@@ -369,7 +372,18 @@ class StdDatabase {
       const TriangleDesc* query_tri;
       const TriangleDesc* db_tri;
     };
-    std::unordered_map<int, std::vector<PairRef>> votes;
+    // Look-alike places vote in very large numbers: count them all, but keep only the pairs that are compared below.
+    struct Votes {
+      int count = 0;
+      std::vector<PairRef> pairs;
+    };
+    int max_id = -1;
+    for (const auto& kv : submaps_) max_id = std::max(max_id, kv.first);
+    std::vector<char> usable(static_cast<size_t>(max_id + 1), 0);
+    for (const auto& kv : submaps_) {
+      if (kv.first >= 0 && kv.second.keyframe_id < exclude_min_kf_id) usable[kv.first] = 1;
+    }
+    std::vector<Votes> votes(usable.size());
 
     for (const auto& qt : q_tris) {
       const int b0 = static_cast<int>(std::floor(qt.side_lengths(0) / params_.side_resolution));
@@ -384,32 +398,28 @@ class StdDatabase {
             auto it = hash_table_.find(h);
             if (it == hash_table_.end()) continue;
             for (const auto& dt : it->second) {
-              auto sm_it = submaps_.find(dt.submap_id);
-              if (sm_it == submaps_.end()) continue;
-              if (sm_it->second.keyframe_id >= exclude_min_kf_id) continue;
+              if (dt.submap_id < 0 || dt.submap_id > max_id || !usable[dt.submap_id]) continue;
               if ((qt.side_lengths - dt.side_lengths).cwiseAbs().maxCoeff() > params_.side_resolution * 1.1) {
                 continue;
               }
-              votes[dt.submap_id].push_back({&qt, &dt});
+              Votes& v = votes[dt.submap_id];
+              ++v.count;
+              if (static_cast<int>(v.pairs.size()) < params_.max_tri_pairs_per_submap) v.pairs.push_back({&qt, &dt});
             }
           }
         }
       }
     }
 
-    if (votes.empty()) {
-      return results;
-    }
-
     std::vector<std::pair<int, int>> ranked;
     ranked.reserve(votes.size());
-    for (const auto& kv : votes) {
-      if (static_cast<int>(kv.second.size()) >= params_.min_match_votes) {
-        ranked.emplace_back(static_cast<int>(kv.second.size()), kv.first);
+    for (size_t id = 0; id < votes.size(); ++id) {
+      if (votes[id].count > 0 && votes[id].count >= params_.min_match_votes) {
+        ranked.emplace_back(votes[id].count, static_cast<int>(id));
       }
     }
     std::sort(ranked.begin(), ranked.end(),
-              [](const auto& a, const auto& b) { return a.first > b.first; });
+              [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
     if (static_cast<int>(ranked.size()) > params_.max_candidates_to_verify) {
       ranked.resize(params_.max_candidates_to_verify);
     }
@@ -419,7 +429,11 @@ class StdDatabase {
     for (const auto& cand : ranked) {
       const int submap_id = cand.second;
       const auto& submap = submaps_.at(submap_id);
-      const auto& pairs = votes.at(submap_id);
+      const int kf_id = submap.keyframe_id;
+      if (allowed_kf && (kf_id < 0 || kf_id >= static_cast<int>(allowed_kf->size()) || !(*allowed_kf)[kf_id])) {
+        continue;
+      }
+      const auto& pairs = votes[submap_id].pairs;
 
       StdMatch best_match;
       best_match.submap_id = submap_id;

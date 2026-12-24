@@ -38,7 +38,8 @@ vgicp_voxel_resolution: 0.55
 vgicp_max_corr_dist: 1.5
 vgicp_cauchy_scale: 6.0
 vgicp_max_iterations: 20
-num_threads: 4
+# One thread keeps up and needs about half the CPU of four; single matches take longer.
+num_threads: 1
 # Strict longitudinal observability (rejects straight tunnel walls) while tolerating
 # high floor/ceiling Z eigenvalues at tunnel portals.
 min_trans_eig_thresh: 150.0
