@@ -35,8 +35,8 @@ vgicp_voxel_resolution: 0.40
 vgicp_max_corr_dist: 1.2
 vgicp_cauchy_scale: 4.0
 vgicp_max_iterations: 15
-# One thread keeps up and needs less than half the CPU of three.
-num_threads: 1
+# Same as the tunnel config, where two threads were measured on the RK3588; here only one and three were compared, on a PC.
+num_threads: 2
 min_trans_eig_thresh: 20000.0
 max_trans_cond_ratio: 18.0
 
